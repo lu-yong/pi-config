@@ -12,6 +12,7 @@ models:
 modelSuggestions:
   - gpt-6.2-sol
 thinkingLevel: high
+icon: 
 tools:
   allow:
     - read
