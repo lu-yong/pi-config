@@ -37,6 +37,7 @@ agent/pi-web-access/
 
 agent/crashes.json
 agent/subagent-manager/*
+!agent/subagent-manager/settings.json
 !agent/subagent-manager/agents/
 agent/subagent-manager/agents/*
 !agent/subagent-manager/agents/code-reviewer.md
