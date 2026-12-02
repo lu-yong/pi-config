@@ -19,7 +19,9 @@ This prompt is a **thin shortcut only**. Do **not** invent a second methodology 
 - Parent = membership; dependency = ordering
 - Refer by name, not bare ids
 - Tickets are Wayfinder decision units, not Planning Files Runtime tasks
-- Workspace: `.pi/wayfinder/tickets/`
+- Workspace: ALWAYS `<current session $PWD>/.pi/wayfinder/tickets/` (same base directory as `.pi/planning/` so `/wayfinder handoff` works)
+- NEVER create `.pi/wayfinder/` in a parent directory, a subdirectory, or `~/.pi/wayfinder/`
+- NEVER run `taskmd init`; ALWAYS pass `-d "$PWD/.pi/wayfinder/tickets"` (with `--worktree-scope isolated` when supported)
 
 ## Command routing for $@
 
@@ -37,13 +39,13 @@ Parse the user arguments (`$@`) as follows:
 
 ### `init`
 - check taskmd
-- create `.pi/wayfinder/` and `.pi/wayfinder/tickets/` if needed
+- create `"$PWD/.pi/wayfinder/"` and `"$PWD/.pi/wayfinder/tickets/"` if needed (never `cd` to another directory)
 - do **not** create a Map
 
 ### `chart <topic...>`
 - if no topic after `chart`, clarify first; do not invent Destination
 - short clarification gate
-- then create/update Active Map and initial Tickets per skill
+- then create/update Active Map and initial Tickets under `"$PWD/.pi/wayfinder/tickets"` per skill (without changing the base directory)
 
 ### `work [ticket-name-or-hint...]`
 - advance exactly one Current Ticket

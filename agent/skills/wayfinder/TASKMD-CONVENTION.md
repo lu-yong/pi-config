@@ -13,16 +13,23 @@ Methodology lives in [SKILL.md](SKILL.md). Do not redefine method here.
 
 | Purpose | Path |
 |---|---|
-| Wayfinder Workspace | `.pi/wayfinder/` |
-| taskmd ticket directory | `.pi/wayfinder/tickets/` |
+| Wayfinder Workspace | `<session $PWD>/.pi/wayfinder/` |
+| taskmd ticket directory | `"$PWD/.pi/wayfinder/tickets"` |
 
-Always pass the ticket directory explicitly to taskmd, for example:
+The ticket directory is **ALWAYS** anchored to the current Pi session working directory (`$PWD`) — the same base directory used by `.pi/planning/`.
+
+Always pass the ticket directory explicitly to taskmd using the session `$PWD` path, and pass `--worktree-scope isolated` on `taskmd 0.8.x` (since `0.8.x` defaults to `unified` across sibling git worktrees; omit `--worktree-scope isolated` only if an older `taskmd` version rejects the flag):
 
 ```bash
-taskmd --task-dir .pi/wayfinder/tickets <command>
+taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated <command>
 ```
 
-Use the project's actual relative/absolute path for the current repo.
+Path prohibitions (strict):
+
+1. **NEVER** create `.pi/wayfinder/` in a parent directory (including when `git rev-parse --show-toplevel` differs from session `$PWD`) or in a subdirectory (do not `cd` into a subdir first).
+2. **NEVER** write to `~/.pi/wayfinder/`.
+3. **NEVER** put ticket `.md` files directly under `.pi/wayfinder/` without `/tickets/`.
+4. **NEVER** run `taskmd init` (creates `./tasks/` and `.taskmd.yaml`) and **NEVER** omit `-d "$PWD/.pi/wayfinder/tickets"`.
 
 ## Identity tags
 
@@ -171,17 +178,19 @@ Exact flags may vary by taskmd version. Prefer:
 ### Init workspace
 
 ```bash
-mkdir -p .pi/wayfinder/tickets
+mkdir -p "$PWD/.pi/wayfinder/tickets"
 # optional: smoke-check taskmd against the dir
-taskmd --task-dir .pi/wayfinder/tickets list
+taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated list
 ```
+
+(`$PWD` here is always the Pi session cwd, never a `cd`'d subdirectory.)
 
 ### Create Map
 
-Verified against taskmd `0.2.6`:
+Updated for `taskmd 0.8.x` (`--worktree-scope isolated`; omit that flag only if an older version rejects it):
 
 ```bash
-taskmd -d .pi/wayfinder/tickets add "Wayfinder: <Destination>" \
+taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated add "Wayfinder: <Destination>" \
   --tags wayfinder:map --status in-progress --format json
 ```
 
@@ -190,7 +199,7 @@ Then overwrite the created markdown body with the Map template. Default `taskmd 
 ### Create Ticket
 
 ```bash
-taskmd -d .pi/wayfinder/tickets add "<question-focused title>" \
+taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated add "<question-focused title>" \
   --tags wayfinder:<type> --status pending --parent <map-id> --format json
 ```
 
@@ -204,14 +213,14 @@ Second pass after create:
 
 ```bash
 # conceptual
-taskmd -d .pi/wayfinder/tickets set <ticket-id> --depends-on <upstream-id>
+taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated set <ticket-id> --depends-on <upstream-id>
 # multiple: --depends-on 002,003
 ```
 
 ### Mark Current Ticket
 
 ```bash
-taskmd -d .pi/wayfinder/tickets set <ticket-id> --status in-progress
+taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated set <ticket-id> --status in-progress
 ```
 
 Set chosen Ticket to `status=in-progress`.  
@@ -220,8 +229,8 @@ Ensure no other non-map Ticket remains `in-progress` unless the user intentional
 ### Complete Ticket
 
 ```bash
-taskmd -d .pi/wayfinder/tickets set <ticket-id> --status completed
-# or: taskmd -d .pi/wayfinder/tickets set <ticket-id> --done
+taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated set <ticket-id> --status completed
+# or: taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated set <ticket-id> --done
 ```
 
 1. write `## Resolution`
@@ -251,7 +260,7 @@ Human inspection surface. This is a long-running **ordinary process**, not a Pi 
 4. Read `.result.pane.pane_id` from the successful response and use that exact value as `pane_id` below. Do not target the caller or guess an ID. Submit the server command in the new pane:
 
    ```bash
-   herdr pane run "$pane_id" 'taskmd -d .pi/wayfinder/tickets web start --port 8080 --open'
+   herdr pane run "$pane_id" 'taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated web start --port 8080 --open'
    herdr pane read "$pane_id" --source recent-unwrapped --lines 60
    ```
 
@@ -260,10 +269,10 @@ Human inspection surface. This is a long-running **ordinary process**, not a Pi 
 
 The Herdr control commands are one-shot `bash` calls; the server itself runs in its terminal pane. Do not host it inside `subagent`, block the parent with the foreground server, or use `nohup`/an untracked background shell job.
 
-If Herdr is unavailable, do not pretend a pane was created. Give this command for the user to run in a separate terminal at the project root, and explain that Ctrl+C stops it:
+If Herdr is unavailable, do not pretend a pane was created. Give this command for the user to run in a separate terminal at the Pi session working directory, and explain that Ctrl+C stops it:
 
 ```bash
-taskmd -d .pi/wayfinder/tickets web start --port 8080 --open
+taskmd -d "$PWD/.pi/wayfinder/tickets" --worktree-scope isolated web start --port 8080 --open
 ```
 
 
@@ -287,7 +296,8 @@ Stop and ask the human when detecting:
 
 - multiple Active Maps
 - multiple Current Tickets without explicit user intent
-- Wayfinder-tagged records outside `.pi/wayfinder/tickets/`
+- `.pi/wayfinder/` detected in a parent directory or subdirectory relative to session `$PWD` (confirm the intended workspace path instead of silently creating a second workspace)
+- Wayfinder-tagged records outside `"$PWD/.pi/wayfinder/tickets"`
 - Tickets without parent Map
 - circular dependencies (use taskmd validate if available)
 

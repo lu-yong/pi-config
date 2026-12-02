@@ -72,13 +72,18 @@ Details of CLI flags, tags, filters, and templates live in [TASKMD-CONVENTION.md
 
 ## Workspace
 
-- Path: `.pi/wayfinder/`
-- taskmd ticket dir: `.pi/wayfinder/tickets/`
-- Per-repository isolation
-- Local only; already covered by `.pi/` gitignore in this dotfiles repo
+- Path: `<session $PWD>/.pi/wayfinder/`
+- taskmd ticket dir: `<session $PWD>/.pi/wayfinder/tickets/`
+- **Session-cwd anchoring**: ALWAYS anchor `.pi/wayfinder/` and `.pi/wayfinder/tickets/` to the **current Pi session working directory (`$PWD`)** — the exact same base directory where `.pi/planning/` lives so `/wayfinder handoff` can bridge into Planning Files Runtime.
+- **Forbidden locations**:
+  - NEVER create `.pi/wayfinder/` in a parent directory (even when `git rev-parse --show-toplevel` is higher than session `$PWD`).
+  - NEVER create `.pi/wayfinder/` in a subdirectory (never `cd` into a subproject before creating or running `taskmd`).
+  - NEVER create or write Wayfinder records in `~/.pi/wayfinder/`.
+- Per-workspace isolation
+- Local only; keep `.pi/` gitignored as appropriate
 - Lazy init: create only on explicit Wayfinder start (`init` / first `chart`), never from mere discussion
 
-One **Active Map** per repository at a time.
+One **Active Map** per workspace/session directory at a time.
 
 ## Map
 
@@ -207,6 +212,7 @@ Fog is formal. Out of Scope is formal. Neither is a junk drawer.
 6. **Parent = membership; Dependency = ordering**
 7. **No silent tracker fallback**
 8. **No silent destination invention**
+9. **Session-cwd Workspace Anchoring** — every `taskmd` read and mutation must explicitly target `<session $PWD>/.pi/wayfinder/tickets` (same base directory as `.pi/planning/`)
 
 Parallel **read-only** sub-agents are allowed for research if all results merge back into the same Current Ticket / Map.
 
@@ -330,3 +336,5 @@ Never confuse:
 - resolve many unrelated Tickets in one unfocused session
 - use bare ids in human-facing narration
 - silently expand Destination scope
+- place `.pi/wayfinder/` in a parent directory, a subdirectory, or `~/.pi/wayfinder/`
+- run `taskmd init` (which creates `./tasks/` and `.taskmd.yaml`)

@@ -82,7 +82,7 @@ Work   →  在已有 Map 上前进
 ## 前置条件
 
 1. 本机已安装 **taskmd**（`command -v taskmd`）
-2. 在**目标仓库**里使用（每个 repo 独立 workspace）
+2. 在**目标工作目录**启动 Pi（`.pi/wayfinder/tickets/` 固定跟随**当前 Pi 会话工作目录**，与 `.pi/planning/` 同级；不要建到父目录、子目录或 `~/.pi/wayfinder/`，否则 `/wayfinder handoff` 无法衔接）
 
 没有 taskmd 时：skill 会停，并要求你自己装或**明确授权** agent 安装。  
 **不会**偷偷换成别的 issue tracker。
@@ -102,10 +102,10 @@ Work   →  在已有 Map 上前进
 | `/wayfinder handoff [Map 完整标题]` | 检查所有 Ticket，把决策交给 Planning Files Runtime 起草目标 |
 | `/wayfinder help` | 命令说明 |
 
-数据目录（本地，通常被 `.pi/` gitignore）：
+数据目录（固定在当前 Pi 会话工作目录下，与 `.pi/planning/` 同级，通常被 `.pi/` gitignore）：
 
 ```text
-.pi/wayfinder/tickets/
+$PWD/.pi/wayfinder/tickets/
 ```
 
 ---
@@ -158,7 +158,9 @@ Work   →  在已有 Map 上前进
 3. Frontier 上不再有「还得先决策」的 Ticket  
 4. 剩下主要是「怎么实现」  
 
-在目标仓库运行 `/wayfinder handoff`。命令检查整张 Map。`pending`、`in-progress`、`blocked` 都会挡住交接；`completed` 必须写有 Resolution；`cancelled` 按已退出范围处理。`Not Yet Specified` 里还有待决事项时，命令会显示具体内容。
+在当前会话工作目录运行 `/wayfinder handoff`。命令检查整张 Map。`pending`、`in-progress`、`blocked` 都会挡住交接；`completed` 必须写有 Resolution；`cancelled` 按已退出范围处理。`Not Yet Specified` 里还有待决事项时，命令会显示具体内容。
+
+如果当前目录缺少 `.pi/wayfinder/tickets/`（或里面没有 Map），`/wayfinder handoff` 会自动扫描父目录、子目录以及漏掉 `/tickets/` 的 `.pi/wayfinder/`，在报错中指出实际位置，方便你移回当前目录或切换目录后重试。
 
 没有待决事项时，`Not Yet Specified` 可以留空，也可以写 `无待决事项`。检查通过后，Planning Files Runtime 用 Destination、Notes、Decisions So Far、Out of Scope 和每张已完成 Ticket 的 Resolution 进入 `/plan-goal-set` 起草流程。Pi 收到起草消息后会完成 Map。如果启动中断，重新运行 `/wayfinder handoff` 会用最新决策继续同一份草稿。目标就绪后，由你运行 `/plan-goal-impl` 开始实现。
 
