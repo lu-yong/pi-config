@@ -1,6 +1,6 @@
 /**
  * Q&A 抽取管线 — 纯逻辑，不依赖 pi 运行时
- * 包含 [Q]/[O] 协议定义与解析、会话文本提取、指纹与自动触发判定
+ * 包含结构化抽取工具定义与解析、[Q]/[O] 文本协议回退、会话文本提取、指纹与自动触发判定
  */
 
 export interface QItem {
@@ -8,25 +8,75 @@ export interface QItem {
 	options: string[];
 }
 
-/** 抽取器的 system prompt，与 parseQuestions 共同定义 [Q]/[O] 协议 */
-export const SYSTEM_PROMPT = `You are a question extractor. Given text from a conversation, find ALL questions that need a decision/answer from the user.
+export const EXTRACT_QUESTIONS_TOOL_NAME = "submit_extracted_questions";
 
-Output each question in this EXACT format (one per block, separated by blank line):
+/**
+ * 抽取专用工具 Schema（纯 JSON Schema 对象，保持零运行时依赖）。
+ * 省略 minItems/maxItems 以兼容 strict JSON Schema provider，并启用 strict: "prefer"。
+ */
+export const EXTRACT_QUESTIONS_TOOL = {
+	name: EXTRACT_QUESTIONS_TOOL_NAME,
+	description:
+		"Submit ALL distinct questions from the assistant reply that require a decision, confirmation, or choice from the user, in their original order. Call with questions: [] if no user-facing questions exist.",
+	parameters: {
+		type: "object",
+		additionalProperties: false,
+		required: ["questions"],
+		properties: {
+			questions: {
+				type: "array",
+				description: "All extracted user-facing questions in order, or [] if there are none.",
+				items: {
+					type: "object",
+					additionalProperties: false,
+					required: ["question", "options"],
+					properties: {
+						question: {
+							type: "string",
+							description:
+								"A concise, self-contained question in the reply's language with key context preserved.",
+						},
+						options: {
+							type: "array",
+							items: { type: "string" },
+							description: "2-5 concise, mutually exclusive answer options.",
+						},
+					},
+				},
+			},
+		},
+	},
+	constrainedSampling: {
+		type: "json_schema" as const,
+		strict: "prefer" as const,
+	},
+};
 
-<code>
-[Q] 问题文本
-[O] 选项1
-[O] 选项2
-[O] 选项3
-</code>
+/** 抽取器的 system prompt，引导模型优先调用结构化工具，并保留 [Q]/[O] 文本协议作为兜底 */
+export const SYSTEM_PROMPT = `You are a question extractor. Your sole job is to find EVERY distinct question in the provided assistant reply that requires a decision, confirmation, or choice from the user.
 
 Rules:
-- Only extract REAL questions that the user should answer (not rhetorical)
-- Provide 2-5 concise options per question
-- Keep options mutually exclusive
-- If a question is Yes/No, options should be like "是" / "否" or the two clear choices
-- Output ONLY the [Q]/[O] blocks, nothing else
-- If no questions found, output: [NONE]`;
+- NEVER answer the questions yourself.
+- Scan the ENTIRE reply carefully (especially numbered/bulleted lists and concluding decision sections) without merging or dropping any item.
+- Only extract REAL questions the user needs to decide or answer (ignore rhetorical questions).
+- Keep each question concise, self-contained, and in the reply's language with key context preserved.
+- Provide 2-5 concise, mutually exclusive options per question (e.g., "是" / "否" or clear choices for Yes/No questions).
+- Call the "${EXTRACT_QUESTIONS_TOOL_NAME}" tool once with ALL extracted questions in order, or with questions: [] if none exist.
+
+Fallback ONLY if tool calling is unavailable:
+Output each question in plain lines using [Q] and [O] markers (or [NONE] if no questions exist):
+[Q] 问题文本
+[O] 选项1
+[O] 选项2`;
+
+/** 将待抽取的 AI 回复包裹在定界符中，避免抽取模型把长回复当作对话问题直接作答 */
+export function buildExtractionUserPrompt(replyText: string): string {
+	return (
+		"Extract ALL questions that require a decision, confirmation, or answer from the user in the assistant reply below. " +
+		"Do not answer the questions yourself; preserve every distinct question in order.\n\n" +
+		`<assistant_reply>\n${replyText}\n</assistant_reply>`
+	);
+}
 
 /** 会话条目的最小结构描述，避免依赖 pi 类型 */
 export interface BranchContentPart {
@@ -303,21 +353,180 @@ export function shouldAutoExtract(text: string, seen: ReadonlySet<string>): bool
 	return !seen.has(fingerprint(text));
 }
 
+/** 响应内容块的结构描述，兼容 pi-ai AssistantMessage.content 而不引入运行时依赖 */
+export interface ExtractionResponseBlock {
+	type: string;
+	text?: string;
+	name?: string;
+	arguments?: unknown;
+	argumentsError?: string;
+}
+
+export type ExtractionParseResult =
+	| { kind: "ok"; questions: QItem[] }
+	| { kind: "none" }
+	| { kind: "empty" }
+	| { kind: "unparseable"; reason: string };
+
+const QUESTION_LINE = /^(?:(?:[-*+]|\d+[.)])\s+)?(?:\*\*\[Q\d*\]\*\*|\[Q\d*\])[:：]?\s*(.+)$/;
+const OPTION_LINE = /^(?:(?:[-*+]|\d+[.)])\s+)?(?:\*\*\[O\d*\]\*\*|\[O\d*\])[:：]?\s*(.+)$/;
+
+function stripInlineCodeTags(line: string): string {
+	return line.replace(/^<code>\s*/i, "").replace(/\s*<\/code>$/i, "").trim();
+}
+
+function deduplicateOptions(rawOptions: readonly unknown[]): string[] {
+	const seen = new Set<string>();
+	const options: string[] = [];
+	for (const item of rawOptions) {
+		if (typeof item !== "string") continue;
+		const trimmed = item.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		options.push(trimmed);
+	}
+	return options;
+}
+
+function normalizeQuestionItems(rawList: readonly unknown[]): QItem[] {
+	const items: QItem[] = [];
+	for (const entry of rawList) {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const record = entry as Record<string, unknown>;
+		const question = typeof record.question === "string" ? record.question.trim() : "";
+		if (!question || !Array.isArray(record.options)) continue;
+		const options = deduplicateOptions(record.options);
+		if (options.length === 0) continue;
+		items.push({ question, options });
+	}
+	return items;
+}
+
+type ParsedQuestionsArray =
+	| { valid: true; questions: QItem[] }
+	| { valid: false; reason: string };
+
+function parseQuestionsArray(rawQuestions: unknown): ParsedQuestionsArray {
+	let target: unknown = rawQuestions;
+	if (typeof target === "string") {
+		try {
+			target = JSON.parse(target);
+		} catch {
+			return { valid: false, reason: "questions 字段不是合法 JSON" };
+		}
+	}
+	if (!Array.isArray(target)) return { valid: false, reason: "questions 字段必须是数组" };
+	if (target.length === 0) return { valid: true, questions: [] };
+	const normalized = normalizeQuestionItems(target);
+	if (normalized.length === 0) return { valid: false, reason: "questions 数组中没有合法的问题条目" };
+	return { valid: true, questions: normalized };
+}
+
+function parseToolCallArguments(rawArgs: unknown): ParsedQuestionsArray {
+	let parsed: unknown = rawArgs;
+	if (typeof parsed === "string") {
+		try {
+			parsed = JSON.parse(parsed);
+		} catch {
+			return { valid: false, reason: "工具参数不是合法 JSON" };
+		}
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return { valid: false, reason: "工具参数必须是对象" };
+	}
+	return parseQuestionsArray((parsed as Record<string, unknown>).questions);
+}
+
+function parseJsonQuestions(text: string): ParsedQuestionsArray | null {
+	const trimmed = text.trim();
+	const fence = trimmed.match(/^```[^\n]*\r?\n([\s\S]*?)```$/);
+	const body = (fence ? fence[1]! : trimmed).trim();
+	if (!body.startsWith("{") && !body.startsWith("[")) return null;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(body);
+	} catch {
+		return null;
+	}
+	if (Array.isArray(parsed)) return parseQuestionsArray(parsed);
+	if (parsed && typeof parsed === "object") {
+		return parseQuestionsArray((parsed as Record<string, unknown>).questions);
+	}
+	return null;
+}
+
+/** 从助手回复文本中解析 [Q]/[O] 问题块，支持常见列表前缀、加粗标记、编号标签和可选 <code> 标签 */
 export function parseQuestions(text: string): QItem[] {
 	const result: QItem[] = [];
 	let current: QItem | null = null;
 	for (const raw of text.split("\n")) {
-		const line = raw.trim();
+		const line = stripInlineCodeTags(raw.trim());
 		if (!line) continue;
 		if (/^\[NONE\]$/.test(line)) return [];
-		const question = line.match(/^\[Q\]\s*(.+)$/);
-		const option = line.match(/^\[O\]\s*(.+)$/);
+		const question = line.match(QUESTION_LINE);
+		const option = line.match(OPTION_LINE);
 		if (question) {
-			current = { question: question[1]!, options: [] };
+			current = { question: question[1]!.trim(), options: [] };
 			result.push(current);
 		} else if (option && current) {
-			current.options.push(option[1]!);
+			current.options.push(option[1]!.trim());
 		}
 	}
-	return result.filter((question) => question.options.length > 0);
+	return result
+		.map((item) => ({ question: item.question, options: deduplicateOptions(item.options) }))
+		.filter((item) => item.question.length > 0 && item.options.length > 0);
+}
+
+/**
+ * 解析抽取模型返回的完整内容块：
+ * 1. 优先读取 submit_extracted_questions 工具调用（支持同一回复中的多次调用合并）；
+ * 2. 若无有效工具调用，则按文本回退解析（[NONE] -> JSON -> [Q]/[O]）；
+ * 3. 区分"无问题"、"空响应"与"无法解析"，避免把模型不听话静默当成无问题。
+ */
+export function extractQuestionsFromResponse(content: readonly ExtractionResponseBlock[]): ExtractionParseResult {
+	const collected: QItem[] = [];
+	let hadValidToolCall = false;
+	let lastToolError: string | null = null;
+
+	for (const block of content) {
+		if (block.type !== "toolCall" || block.name !== EXTRACT_QUESTIONS_TOOL_NAME) continue;
+		if (block.argumentsError) {
+			lastToolError = block.argumentsError;
+			continue;
+		}
+		const parsed = parseToolCallArguments(block.arguments);
+		if (!parsed.valid) {
+			lastToolError = parsed.reason;
+			continue;
+		}
+		hadValidToolCall = true;
+		collected.push(...parsed.questions);
+	}
+
+	if (collected.length > 0) return { kind: "ok", questions: collected };
+	if (hadValidToolCall) return { kind: "none" };
+
+	const text = content
+		.filter((block): block is ExtractionResponseBlock & { text: string } => block.type === "text" && typeof block.text === "string")
+		.map((block) => block.text)
+		.join("\n");
+
+	if (text.trim() === "") {
+		return lastToolError !== null ? { kind: "unparseable", reason: lastToolError } : { kind: "empty" };
+	}
+
+	if (text.split("\n").some((raw) => /^\[NONE\]$/.test(stripInlineCodeTags(raw.trim())))) {
+		return { kind: "none" };
+	}
+
+	const jsonResult = parseJsonQuestions(text);
+	if (jsonResult?.valid) {
+		return jsonResult.questions.length > 0 ? { kind: "ok", questions: jsonResult.questions } : { kind: "none" };
+	}
+
+	const textQuestions = parseQuestions(text);
+	if (textQuestions.length > 0) return { kind: "ok", questions: textQuestions };
+
+	const reason = lastToolError ?? (jsonResult && !jsonResult.valid ? jsonResult.reason : "模型输出不符合预期格式");
+	return { kind: "unparseable", reason };
 }

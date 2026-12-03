@@ -13,11 +13,14 @@ import { BorderedLoader } from "@earendil-works/pi-coding-agent";
 import { askExtractedQuestions } from "../question-taking/interaction.ts";
 import { isQnaSuppressedByActiveGoal, rejectManualQnaForActiveGoal } from "./goal-policy.ts";
 import {
+	EXTRACT_QUESTIONS_TOOL,
 	SYSTEM_PROMPT,
 	type BranchEntry,
+	type ExtractionParseResult,
+	buildExtractionUserPrompt,
+	extractQuestionsFromResponse,
 	fingerprint,
 	getLastAssistantText,
-	parseQuestions,
 	shouldAutoExtract,
 } from "./extraction.ts";
 import { authFallbackNotice, defaultQnaSettings, normalizeQnaSettings, resolveExtractionModel, type QnaSettings } from "./settings.ts";
@@ -132,7 +135,7 @@ async function hasResolvedAuth(ctx: ExtensionContext, model: Model<any>): Promis
 type ExtractionOutcome =
 	| { kind: "aborted" }
 	| { kind: "error"; message: string }
-	| { kind: "text"; text: string };
+	| { kind: "result"; parsed: ExtractionParseResult };
 
 function errorMessageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -151,25 +154,21 @@ export async function runQna(ctx: ExtensionContext, lastText: string, settings: 
 		const doExtract = async (): Promise<ExtractionOutcome> => {
 			const userMessage: UserMessage = {
 				role: "user",
-				content: [{ type: "text", text: lastText }],
+				content: [{ type: "text", text: buildExtractionUserPrompt(lastText) }],
 				timestamp: Date.now(),
 			};
 			// The current runtime owns provider dispatch and request-time auth.
 			// streamSimple accepts the normalized thinking level, unlike stream.
 			const response = await ctx.modelRegistry.streamSimple(
 				model,
-				{ systemPrompt: SYSTEM_PROMPT, messages: [userMessage] },
+				{ systemPrompt: SYSTEM_PROMPT, messages: [userMessage], tools: [EXTRACT_QUESTIONS_TOOL] },
 				{ reasoning: thinking, signal: loader.signal },
 			).result();
 			if (response.stopReason === "aborted") return { kind: "aborted" };
 			if (response.stopReason === "error") {
 				return { kind: "error", message: response.errorMessage ?? "provider 返回了错误但没有给出错误信息" };
 			}
-			const text = response.content
-				.filter((content): content is { type: "text"; text: string } => content.type === "text")
-				.map((content) => content.text)
-				.join("\n");
-			return { kind: "text", text };
+			return { kind: "result", parsed: extractQuestionsFromResponse(response.content) };
 		};
 
 		// Terminal error/aborted responses resolve; also cover a synchronous throw
@@ -186,21 +185,25 @@ export async function runQna(ctx: ExtensionContext, lastText: string, settings: 
 		ctx.ui.notify(`抽取失败（${model.id}）：${outcome.message}`, "error");
 		return;
 	}
-	// 拿到了响应但一个字都没有：和中止、和报错都得分开报，否则用户无从判断该改配置还是重试。
-	if (outcome.text.trim() === "") {
+
+	const { parsed } = outcome;
+	// 拿到了响应但没有任何文本或工具调用：和中止、报错、无法解析都分开报，便于排查。
+	if (parsed.kind === "empty") {
 		ctx.ui.notify(`抽取模型 ${model.id} 没有返回任何文本`, "error");
 		return;
 	}
-
-	const questions = parseQuestions(outcome.text);
-	if (questions.length === 0) {
+	if (parsed.kind === "unparseable") {
+		ctx.ui.notify(`抽取模型 ${model.id} 返回了无法解析的内容（${parsed.reason}）`, "warning");
+		return;
+	}
+	if (parsed.kind === "none") {
 		ctx.ui.notify("未在 AI 回复中发现问题", "info");
 		return;
 	}
 
 	processedMessageIds.add(fingerprint(lastText));
 
-	const answers = await askExtractedQuestions(ctx.ui, questions);
+	const answers = await askExtractedQuestions(ctx.ui, parsed.questions);
 	if (!answers) {
 		ctx.ui.notify("已跳过 Q&A", "info");
 		return;

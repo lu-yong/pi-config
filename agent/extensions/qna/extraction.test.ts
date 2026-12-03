@@ -3,6 +3,9 @@ import { test } from "node:test";
 
 import {
 	type BranchEntry,
+	EXTRACT_QUESTIONS_TOOL_NAME,
+	buildExtractionUserPrompt,
+	extractQuestionsFromResponse,
 	fingerprint,
 	getLastAssistantText,
 	hasTrailingQuestion,
@@ -333,4 +336,205 @@ test("getLastAssistantText returns undefined for an empty branch or textless mes
 test("getLastAssistantText falls through a textless assistant message to an older one", () => {
 	// Pins continue-vs-return semantics: a textless stopped message must not end the walk.
 	assert.equal(getLastAssistantText([assistant("stop", ["旧"]), assistant("stop", [])]), "旧");
+});
+
+// ---- 提示词包装与宽容解析 ----
+
+test("buildExtractionUserPrompt wraps reply text in assistant_reply tags", () => {
+	const prompt = buildExtractionUserPrompt("1. 是否继续？\n2. 选哪个？");
+	assert.match(prompt, /Do not answer the questions yourself/);
+	assert.ok(prompt.includes("<assistant_reply>\n1. 是否继续？\n2. 选哪个？\n</assistant_reply>"));
+});
+
+test("parseQuestions tolerates list prefixes, bold markers, numbered tags, inline code tags, and dedups options", () => {
+	const raw = [
+		"<code>",
+		"1. **[Q1]**：走查步骤是否改写进 testing.md？",
+		"- [O1] 同意",
+		"- [O2] 保留现状",
+		"- [O3] 同意",
+		"",
+		"- [Q2] proposal.md 如何处理?",
+		"  * **[O]** 删除",
+		"  * **[O]** 迁到 openspec",
+		"</code>",
+		"",
+		"<code>[Q3] 内容回写何时做？</code>",
+		"<code>[O] 这次一起补齐</code>",
+		"<code>[O] 另开任务</code>",
+	].join("\n");
+
+	assert.deepEqual(parseQuestions(raw), [
+		{ question: "走查步骤是否改写进 testing.md？", options: ["同意", "保留现状"] },
+		{ question: "proposal.md 如何处理?", options: ["删除", "迁到 openspec"] },
+		{ question: "内容回写何时做？", options: ["这次一起补齐", "另开任务"] },
+	]);
+});
+
+// ---- 结构化响应解析 (toolCall + 文本回退 + 失败诊断) ----
+
+test("extractQuestionsFromResponse extracts all questions from a single tool call", () => {
+	const result = extractQuestionsFromResponse([
+		{
+			type: "toolCall",
+			name: EXTRACT_QUESTIONS_TOOL_NAME,
+			arguments: {
+				questions: [
+					{ question: "走查步骤是否改写进 testing.md？", options: ["同意", "保留在 design.md", "同意"] },
+					{ question: "proposal.md 是删除还是迁移？", options: ["删除", "迁到 AOSP openspec"] },
+					{ question: "文档内容脱节何时回写？", options: ["这次一起补齐", "先做结构合规，内容另开任务"] },
+				],
+			},
+		},
+	]);
+
+	assert.deepEqual(result, {
+		kind: "ok",
+		questions: [
+			{ question: "走查步骤是否改写进 testing.md？", options: ["同意", "保留在 design.md"] },
+			{ question: "proposal.md 是删除还是迁移？", options: ["删除", "迁到 AOSP openspec"] },
+			{ question: "文档内容脱节何时回写？", options: ["这次一起补齐", "先做结构合规，内容另开任务"] },
+		],
+	});
+});
+
+test("extractQuestionsFromResponse merges multiple tool calls in order", () => {
+	const result = extractQuestionsFromResponse([
+		{
+			type: "toolCall",
+			name: EXTRACT_QUESTIONS_TOOL_NAME,
+			arguments: { questions: [{ question: "Q1?", options: ["A", "B"] }] },
+		},
+		{
+			type: "toolCall",
+			name: "unrelated_tool",
+			arguments: { questions: [{ question: "Ignored?", options: ["X"] }] },
+		},
+		{
+			type: "toolCall",
+			name: EXTRACT_QUESTIONS_TOOL_NAME,
+			arguments: {
+				questions: [
+					{ question: "Q2?", options: ["C", "D"] },
+					{ question: "Q3?", options: ["E", "F"] },
+				],
+			},
+		},
+	]);
+
+	assert.deepEqual(result, {
+		kind: "ok",
+		questions: [
+			{ question: "Q1?", options: ["A", "B"] },
+			{ question: "Q2?", options: ["C", "D"] },
+			{ question: "Q3?", options: ["E", "F"] },
+		],
+	});
+});
+
+test("extractQuestionsFromResponse distinguishes explicit empty questions from malformed tool calls", () => {
+	assert.deepEqual(
+		extractQuestionsFromResponse([
+			{ type: "toolCall", name: EXTRACT_QUESTIONS_TOOL_NAME, arguments: { questions: [] } },
+		]),
+		{ kind: "none" },
+	);
+
+	// 非空数组但没有合法项 -> 格式错误，不能静默当成无问题
+	const invalid = extractQuestionsFromResponse([
+		{
+			type: "toolCall",
+			name: EXTRACT_QUESTIONS_TOOL_NAME,
+			arguments: { questions: [{ question: "缺少选项", options: [] }] },
+		},
+	]);
+	assert.equal(invalid.kind, "unparseable");
+
+	// argumentsError 且无文本回退 -> unparseable
+	const argErr = extractQuestionsFromResponse([
+		{
+			type: "toolCall",
+			name: EXTRACT_QUESTIONS_TOOL_NAME,
+			arguments: {},
+			argumentsError: "Unexpected end of JSON input",
+		},
+	]);
+	assert.deepEqual(argErr, { kind: "unparseable", reason: "Unexpected end of JSON input" });
+});
+
+test("extractQuestionsFromResponse handles stringified tool arguments and recovers via text fallback", () => {
+	const doubleEncoded = extractQuestionsFromResponse([
+		{
+			type: "toolCall",
+			name: EXTRACT_QUESTIONS_TOOL_NAME,
+			arguments: { questions: JSON.stringify([{ question: "Q1?", options: ["Yes", "No"] }]) },
+		},
+	]);
+	assert.deepEqual(doubleEncoded, {
+		kind: "ok",
+		questions: [{ question: "Q1?", options: ["Yes", "No"] }],
+	});
+
+	// 工具调用坏了但同条消息里给出了合法文本 -> 可恢复
+	const recovered = extractQuestionsFromResponse([
+		{
+			type: "toolCall",
+			name: EXTRACT_QUESTIONS_TOOL_NAME,
+			arguments: {},
+			argumentsError: "bad json",
+		},
+		{
+			type: "text",
+			text: "[Q] 恢复的问题？\n[O] 是\n[O] 否",
+		},
+	]);
+	assert.deepEqual(recovered, {
+		kind: "ok",
+		questions: [{ question: "恢复的问题？", options: ["是", "否"] }],
+	});
+});
+
+test("extractQuestionsFromResponse falls back to JSON, [Q]/[O], [NONE], empty, and unparseable prose", () => {
+	assert.deepEqual(
+		extractQuestionsFromResponse([
+			{ type: "text", text: '```json\n{"questions":[{"question":"用 JSON?","options":["好","不好"]}]}\n```' },
+		]),
+		{ kind: "ok", questions: [{ question: "用 JSON?", options: ["好", "不好"] }] },
+	);
+
+	assert.deepEqual(
+		extractQuestionsFromResponse([{ type: "text", text: '[{"question":"顶层数组?","options":["A","B"]}]' }]),
+		{ kind: "ok", questions: [{ question: "顶层数组?", options: ["A", "B"] }] },
+	);
+
+	assert.deepEqual(extractQuestionsFromResponse([{ type: "text", text: '{"questions":[]}' }]), { kind: "none" });
+	assert.deepEqual(extractQuestionsFromResponse([{ type: "text", text: "[NONE]" }]), { kind: "none" });
+	assert.deepEqual(extractQuestionsFromResponse([{ type: "text", text: " \n\t " }]), { kind: "empty" });
+
+	const prose = extractQuestionsFromResponse([
+		{ type: "text", text: "好的，我建议采用方案 A，理由如下：\n1. 改动小\n2. 风险低" },
+	]);
+	assert.equal(prose.kind, "unparseable");
+});
+
+test("shouldAutoExtract fires on multi-section Chinese report ending with 3 numbered decisions", () => {
+	const report = [
+		"核对完毕。以下只报告，未改动任何文件。",
+		"",
+		"## 你提的三点",
+		"",
+		"**1. `design.md` 的「真机走查」** — 确认有问题。",
+		"",
+		"| 文件 | 缺失的固定标题 |",
+		"| --- | --- |",
+		"| `code-map.md` | `## 代码与产物映射` |",
+		"",
+		"## 需要你决定的点",
+		"",
+		"1. 走查步骤是很好的**可重复验收方法**。我建议改写成 `testing.md`，去掉日期和结果。是否同意？",
+		"2. `proposal.md` 是删除，还是迁到 AOSP 根的 `openspec/changes/standalone-dvb-app/`？（后者需要另开一个提交。）",
+		"3. 文档与代码脱节（第 6 点）：是这次一起补齐，还是先只做结构合规 + 去结果，内容回写另开任务？",
+	].join("\n");
+
+	assert.equal(shouldAutoExtract(report, new Set()), true);
 });

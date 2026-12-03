@@ -4,13 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test, type TestContext } from "node:test";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { getSystemMessageText } from "@earendil-works/pi-ai/utils/text";
 import { ModelRegistry, ModelRuntime, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import qnaExtension, { runQna } from "./index.ts";
 import { ACTIVE_GOAL_QNA_BLOCK_MESSAGE } from "./goal-policy.ts";
 import { normalizeQnaSettings, defaultQnaSettings } from "./settings.ts";
-import { SYSTEM_PROMPT } from "./extraction.ts";
+import {
+	EXTRACT_QUESTIONS_TOOL,
+	EXTRACT_QUESTIONS_TOOL_NAME,
+	SYSTEM_PROMPT,
+	buildExtractionUserPrompt,
+} from "./extraction.ts";
 import { defaultGoalState } from "../planning-files-runtime/state.ts";
 import type { GoalOverlayStatus } from "../planning-files-runtime/types.ts";
 import { getPaths, writeText } from "../planning-files-runtime/utils.ts";
@@ -95,7 +100,18 @@ test("runtime owns request-time native auth, endpoint, headers and env; configur
 		assert.ok(options?.signal instanceof AbortSignal);
 		assert.equal(context.messages[0].role, "system");
 		assert.equal(getSystemMessageText(context.messages[0]), SYSTEM_PROMPT);
-		assert.equal((context.messages[1].content as Array<{ text?: string }>)[0].text, "Which one?");
+		assert.ok(
+			context.messages[0].toolsAdded?.some(
+				(tool) =>
+					tool.name === EXTRACT_QUESTIONS_TOOL_NAME &&
+					tool.description === EXTRACT_QUESTIONS_TOOL.description,
+			),
+			"extraction request must declare submit_extracted_questions tool",
+		);
+		assert.equal(
+			(context.messages[1].content as Array<{ text?: string }>)[0].text,
+			buildExtractionUserPrompt("Which one?"),
+		);
 		return fauxAssistantMessage("[NONE]");
 	}]);
 	await runQna(f.ctx, "Which one?", cheapSettings);
@@ -548,4 +564,145 @@ test("/qna 守卫：goal 拒绝最先执行，非 tui / 无模型 / 无 AI 回�
 	assert.equal(f.main.state.callCount, 0);
 	assert.equal(f.cheap.state.callCount, 0);
 	assert.equal(f.loaders.length, 0);
+});
+
+test("toolCall 抽取成功：单次工具调用返回 3 题，逐题作答后完整汇总写入编辑器", async (t) => {
+	const f = await fixture(t);
+	const components: any[] = [];
+	const editor: string[] = [];
+	const ctx = interactiveCtx(f, editor, components);
+	f.cheap.setResponses([
+		fauxAssistantMessage(
+			[
+				fauxToolCall(EXTRACT_QUESTIONS_TOOL_NAME, {
+					questions: [
+						{ question: "是否同意把走查改写进 testing.md？", options: ["同意", "不同意"] },
+						{ question: "proposal.md 如何处理？", options: ["删除", "迁到 openspec"] },
+						{ question: "内容脱节何时补齐？", options: ["这次一起", "另开任务"] },
+					],
+				}),
+			],
+			{ stopReason: "toolUse" },
+		),
+	]);
+
+	const running = runQna(ctx, "1. 是否同意？\n2. 如何处理？\n3. 何时补齐？", cheapSettings);
+	await waitUntil(() => components.length >= 2, "第一题应弹出");
+	components[1].handleInput(ENTER); // 同意
+	await waitUntil(() => components.length >= 3, "第二题应弹出");
+	components[2].handleInput(DOWN);
+	components[2].handleInput(ENTER); // 迁到 openspec
+	await waitUntil(() => components.length >= 4, "第三题应弹出");
+	components[3].handleInput(ENTER); // 这次一起
+
+	await running;
+	assert.equal(f.cheap.state.callCount, 1);
+	assert.deepEqual(editor, [
+		"### Q&A 汇总\n\n" +
+			"**Q: 是否同意把走查改写进 testing.md？**\nA: 同意\n\n" +
+			"**Q: proposal.md 如何处理？**\nA: 迁到 openspec\n\n" +
+			"**Q: 内容脱节何时补齐？**\nA: 这次一起\n\n" +
+			"---\n提交后 AI 将根据你的回答继续处理。",
+	]);
+	assert.deepEqual(f.notices, [{ message: "已汇总 3 个问题，编辑后提交即可", level: "info" }]);
+});
+
+test("toolCall 抽取支持同一回复中的多次工具调用按序合并", async (t) => {
+	const f = await fixture(t);
+	const components: any[] = [];
+	const editor: string[] = [];
+	const ctx = interactiveCtx(f, editor, components);
+	f.cheap.setResponses([
+		fauxAssistantMessage(
+			[
+				fauxToolCall(
+					EXTRACT_QUESTIONS_TOOL_NAME,
+					{ questions: [{ question: "问题一？", options: ["A", "B"] }] },
+					{ id: "call-1" },
+				),
+				fauxToolCall(
+					EXTRACT_QUESTIONS_TOOL_NAME,
+					{
+						questions: [
+							{ question: "问题二？", options: ["C", "D"] },
+							{ question: "问题三？", options: ["E", "F"] },
+						],
+					},
+					{ id: "call-2" },
+				),
+			],
+			{ stopReason: "toolUse" },
+		),
+	]);
+
+	const running = runQna(ctx, "1. 问题一？\n2. 问题二？\n3. 问题三？", cheapSettings);
+	await waitUntil(() => components.length >= 2, "第一题应弹出");
+	components[1].handleInput(ENTER);
+	await waitUntil(() => components.length >= 3, "第二题应弹出");
+	components[2].handleInput(ENTER);
+	await waitUntil(() => components.length >= 4, "第三题应弹出");
+	components[3].handleInput(ENTER);
+
+	await running;
+	assert.deepEqual(f.notices, [{ message: "已汇总 3 个问题，编辑后提交即可", level: "info" }]);
+	assert.match(editor[0]!, /\*\*Q: 问题一？\*\*\nA: A/);
+	assert.match(editor[0]!, /\*\*Q: 问题二？\*\*\nA: C/);
+	assert.match(editor[0]!, /\*\*Q: 问题三？\*\*\nA: E/);
+});
+
+test("toolCall 返回空 questions 数组时提示未发现问题", async (t) => {
+	const f = await fixture(t);
+	const components: any[] = [];
+	const editor: string[] = [];
+	const ctx = interactiveCtx(f, editor, components);
+	f.cheap.setResponses([
+		fauxAssistantMessage([fauxToolCall(EXTRACT_QUESTIONS_TOOL_NAME, { questions: [] })], {
+			stopReason: "toolUse",
+		}),
+	]);
+
+	await runQna(ctx, "这里其实只是反问句？不需要决定。", cheapSettings);
+	assert.deepEqual(f.notices, [{ message: "未在 AI 回复中发现问题", level: "info" }]);
+	assert.deepEqual(editor, []);
+	assert.equal(components.length, 1); // 只有 loader
+});
+
+test("不可解析的自由文本或坏工具参数应给 warning 提示，且不计入已处理指纹", async (t) => {
+	const f = await fixture(t);
+	const registered = registerQna(() => ({ qna: { autoExtract: true, model: { provider: "qna-cheap", id: "cheap", thinking: "low" } } }));
+	const components: any[] = [];
+	const editor: string[] = [];
+	const ctx = interactiveCtx(f, editor, components, {
+		cwd: makeCwd(),
+		sessionManager: { getBranch: () => assistantBranch("1. 选 A 还是 B？") },
+	});
+
+	f.cheap.setResponses([
+		fauxAssistantMessage("我建议直接选方案 A，因为改动最小。"),
+		fauxAssistantMessage(
+			[
+				{
+					type: "toolCall",
+					id: "bad-1",
+					name: EXTRACT_QUESTIONS_TOOL_NAME,
+					arguments: {},
+					argumentsError: "Invalid JSON in tool call",
+				},
+			],
+			{ stopReason: "toolUse" },
+		),
+	]);
+
+	await registered.settled!(undefined, ctx);
+	assert.equal(f.notices.length, 1);
+	assert.equal(f.notices[0]!.level, "warning");
+	assert.match(f.notices[0]!.message, /返回了无法解析的内容/);
+	assert.deepEqual(editor, []);
+
+	// 因为上次解析失败未记录指纹，同一回复再次触发时仍允许重试抽取
+	await registered.settled!(undefined, ctx);
+	assert.equal(f.cheap.state.callCount, 2);
+	assert.equal(f.notices.length, 2);
+	assert.equal(f.notices[1]!.level, "warning");
+	assert.match(f.notices[1]!.message, /Invalid JSON in tool call/);
 });
