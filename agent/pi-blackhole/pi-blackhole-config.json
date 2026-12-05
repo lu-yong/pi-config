@@ -22,21 +22,21 @@
   "observerFallbackModels": [
     {
       "provider": "magpie",
-      "id": "group/gemini-hydrogen",
+      "id": "group/gpt-luna",
       "thinking": "low"
     }
   ],
   "reflectorFallbackModels": [
     {
       "provider": "magpie",
-      "id": "group/gemini-hydrogen",
+      "id": "group/gpt-luna",
       "thinking": "low"
     }
   ],
   "dropperFallbackModels": [
     {
       "provider": "magpie",
-      "id": "group/gemini-hydrogen",
+      "id": "group/gpt-luna",
       "thinking": "low"
     }
   ],
