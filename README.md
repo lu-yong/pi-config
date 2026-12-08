@@ -12,6 +12,7 @@
 | `agent/subagent-manager/agents/` | 自定义 `code-reviewer` 子 agent 定义 |
 | `agent/keybindings.json` | 键位覆盖 |
 | `agent/extensions/pi-footer.json` | pi-footer 显示配置 |
+| `agent/pi-goal-x-settings.json` | pi-goal-x 全局设置（完成审计模型） |
 | `web-search.json` | 网络搜索配置 |
 | `docs/adr/` | 仓库的架构决策记录 |
 

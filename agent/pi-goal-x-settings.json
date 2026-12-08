@@ -1,0 +1,5 @@
+{
+  "provider": "magpie",
+  "model": "group/glm-flash",
+  "thinkingLevel": "low"
+}
