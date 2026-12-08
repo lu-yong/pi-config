@@ -46,6 +46,7 @@
 | `planning-files-runtime` | 在项目的 `.pi/planning/` 中维护计划和目标。通过 `/plan-goal-set` 制定目标，`/plan-goal-impl` 开始或恢复执行，`/planning-goal` 查看状态；其他命令和使用细节见[扩展说明](agent/extensions/planning-files-runtime/README.md)。 |
 | `qna` | 在回复结束后提取问题并提供交互式回答界面，也可通过 `/qna` 手动调用。 |
 | `extmgr` | 通过 `/extmgr` 管理已安装 npm 包的启用状态；修改后在界面中应用并重载。独立扩展不在管理范围内。 |
+| `subagent-goal-bridge` | 有 `pi-subagent-manager` 子 agent 在运行时，向 `pi-goal-x` 发送 `pi-goal:busy`，让目标在主会话只等待子 agent 时不自动续跑；没有安装 `pi-goal-x` 时不起作用。 |
 
 ## 技能与子 agent
 
