@@ -16,18 +16,16 @@ const ANCHOR_EDIT_TOOLS = FILE_MUTATION_TOOLS.filter((tool) => !["edit", "write"
 export function draftingSection(cwd: string, slug: string): string {
 	const paths = planPaths(cwd, slug);
 	const design = path.relative(cwd, paths.design);
-	const tasks = path.relative(cwd, paths.tasks);
 	return [
 		"[PLAN DRAFTING ACTIVE]",
-		`You are drafting an implementation plan. Do not implement it. Output goes to ${design} and ${tasks}/task-NN.md.`,
-		"Work through 4 stages. Each stage: analyze -> write -> move on. Ask the user only when key information is missing. Go back a stage if the user changes their mind.",
+		`You are drafting an implementation plan. Do not implement it. Write the plan in ${design}. Make it self-contained so it can be implemented in a fresh session with no drafting history.`,
+		"Work through 3 stages. Each stage: analyze -> write -> move on. Ask the user only when key information is missing. Go back a stage if the user changes their mind.",
 		"",
 		`Stage 1 as-is: read the code. Map the real paths, APIs, data shapes and components involved; list the affected modules. Write it under ## Design in ${design}.`,
 		"Stage 2 design: recommend one approach; note the alternatives and why they were rejected. Cover compatibility, rollback and how the result will be verified. Write it under ## Design.",
-		"Stage 3 story: split the work into vertical slices, each an end-to-end deliverable: what it delivers, which layers it touches, how it is accepted. Flag single-layer stories. Write them under ## Story Breakdown.",
-		`Stage 4 task: break the stories into tasks and mark hard/soft dependencies between them. Write an index table under ## Task Plan, and one card per task in ${tasks}/task-NN.md (goal, files, dependencies, done criteria).`,
+		"Stage 3 story: split the work into vertical slices, each an end-to-end deliverable: what it delivers, which layers it touches, and how it is accepted. Record implementation order and dependencies where they matter. Write this under ## Story Breakdown.",
 		"",
-		"Finish: when all stages are written (every section of the design has content, and every task listed under ## Task Plan has its card) and the goal contract is clear, call propose_plan_goal on its own. The user confirms it in a dialog; on confirmation a pi-goal-x goal is created with this plan as its execution blueprint and implementation starts. Put a command pi-goal-x should run before completion only in verificationContract, as Verify command: `...`.",
+		"Finish: when both design sections have content and the goal contract is clear, call propose_plan_goal on its own. The user chooses whether to start in this session, start in a fresh session, or keep drafting. Execution tasks are proposed in pi-goal-x when the goal needs tracked milestones. Put a command pi-goal-x should run before completion only in verificationContract, as Verify command: `...`.",
 		"",
 		"Tool rules while drafting:",
 		`- Files may change only inside ${path.relative(cwd, paths.root)}/. Use write or edit with a plain path there (no leading @, no file: URL); ${ANCHOR_EDIT_TOOLS.join(", ")} pass only with such a path; copy and move are blocked.`,

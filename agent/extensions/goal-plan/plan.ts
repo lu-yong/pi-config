@@ -2,10 +2,9 @@
  * Plans: where a plan lives, the drafting state kept in the session, what a
  * finished plan must contain, and the pi-goal-x objective it turns into.
  *
- * A plan is a directory `.pi/plans/<slug>/` holding `design.md` (Design,
- * Story Breakdown, Task Plan) and `tasks/task-NN.md`. Several plans can sit
- * side by side, one per goal. Which plan this session works on is session
- * state, persisted as `goal-plan` custom entries on the branch:
+ * A plan is a directory `.pi/plans/<slug>/` holding `design.md` (Design and
+ * Story Breakdown). Several plans can sit side by side, one per goal. The
+ * current plan is persisted as `goal-plan` custom entries on the branch:
  *
  *   idle       no plan in this session
  *   drafting   /plan is writing `slug`
@@ -19,28 +18,36 @@ import path from "node:path";
 
 export const PLANS_DIR = ".pi/plans";
 export const DESIGN_FILE = "design.md";
-export const TASKS_DIR = "tasks";
 export const STATE_ENTRY = "goal-plan";
-export const DESIGN_SECTIONS = ["Design", "Story Breakdown", "Task Plan"] as const;
+export const DESIGN_SECTIONS = ["Design", "Story Breakdown"] as const;
 
 export type DraftState =
 	| { phase: "idle" }
 	| { phase: "drafting"; slug: string; topic: string }
-	/**
-	 * `sent`: a goal-direct request went out without a definite answer, so the
-	 * goal may exist. `confirmedWith`: the pi-goal-x settings the confirmation
-	 * was shown under; a hand-off under other settings needs a new confirmation.
-	 */
-	| { phase: "confirmed"; slug: string; topic: string; objective: string; sent?: boolean; confirmedWith?: ConfirmedSettings };
+	| ConfirmedPlan;
+
+export type ConfirmedPlan = {
+	phase: "confirmed";
+	slug: string;
+	topic: string;
+	objective: string;
+	clearContext?: boolean;
+	/** The session Pi reserved for the handoff before it shut down the source. */
+	handoffSession?: string;
+	/** A goal-direct request went out without a definite answer. */
+	sent?: boolean;
+	/** The settings shown at confirmation. Other settings may require a new confirmation. */
+	confirmedWith?: ConfirmedSettings;
+};
 
 /** The pi-goal-x settings that change what a confirmed objective does. */
 export type ConfirmedSettings = { contractsDisabled: boolean; objectiveMaxChars?: number };
 
-export type PlanPaths = { root: string; design: string; tasks: string };
+export type PlanPaths = { root: string; design: string };
 
 export function planPaths(cwd: string, slug: string): PlanPaths {
 	const root = path.join(cwd, PLANS_DIR, slug);
-	return { root, design: path.join(root, DESIGN_FILE), tasks: path.join(root, TASKS_DIR) };
+	return { root, design: path.join(root, DESIGN_FILE) };
 }
 
 /** A slug is one path segment of lowercase ASCII letters, digits and dashes. */
@@ -63,6 +70,8 @@ function isDraftState(value: unknown): value is DraftState {
 	if (!isValidSlug(state.slug) || typeof state.topic !== "string") return false;
 	if (state.phase === "drafting") return true;
 	if (state.phase !== "confirmed" || typeof state.objective !== "string" || state.objective === "") return false;
+	if (state.clearContext !== undefined && typeof state.clearContext !== "boolean") return false;
+	if (state.handoffSession !== undefined && (typeof state.handoffSession !== "string" || !path.isAbsolute(state.handoffSession) || state.clearContext !== true)) return false;
 	if (state.sent !== undefined && typeof state.sent !== "boolean") return false;
 	return state.confirmedWith === undefined || isConfirmedSettings(state.confirmedWith);
 }
@@ -157,7 +166,6 @@ export function createPlan(cwd: string, topic: string, now: Date, mkdir: (target
 		}
 		const paths = planPaths(cwd, slug);
 		if (!realPlanRoot(cwd, slug)) throw new Error(`${PLANS_DIR}/${slug} is not a plain directory; refusing to write a plan there.`);
-		fs.mkdirSync(paths.tasks);
 		const title = topic.replace(/\s+/g, " ").trim() || "Plan";
 		fs.writeFileSync(paths.design, `# ${title}\n\n${DESIGN_SECTIONS.map((section) => `## ${section}\n`).join("\n")}`, { flag: "wx" });
 		return slug;
@@ -182,7 +190,7 @@ function sections(markdown: string): Map<string, string> {
 	return result;
 }
 
-/** Why the plan is not finished, or undefined when every section and every listed task card has content. */
+/** Why the plan is unfinished, or undefined when every required section has content. */
 export function planProblem(paths: PlanPaths, cwd: string): string | undefined {
 	const where = (target: string) => path.relative(cwd, target);
 	let design: string;
@@ -194,16 +202,6 @@ export function planProblem(paths: PlanPaths, cwd: string): string | undefined {
 	const bodies = sections(design);
 	const empty = DESIGN_SECTIONS.filter((section) => !hasContent(bodies.get(section) ?? ""));
 	if (empty.length) return `${where(paths.design)} has no content under: ${empty.map((section) => `## ${section}`).join(", ")}.`;
-	const tasks = [...new Set((bodies.get("Task Plan") ?? "").match(/task-\d+/gi)?.map((task) => task.toLowerCase()))];
-	if (tasks.length === 0) return `## Task Plan in ${where(paths.design)} lists no tasks (task-NN).`;
-	const missing = tasks.filter((task) => {
-		try {
-			return !hasContent(fs.readFileSync(path.join(paths.tasks, `${task}.md`), "utf8"));
-		} catch {
-			return true;
-		}
-	});
-	if (missing.length) return `These task cards are missing or empty in ${where(paths.tasks)}/: ${missing.map((task) => `${task}.md`).join(", ")}.`;
 	return undefined;
 }
 
@@ -246,10 +244,9 @@ export function verifyCommand(proposal: GoalProposal): string | undefined {
 	return proposal.verificationContract ? VERIFY_COMMAND.exec(proposal.verificationContract)?.[1] : undefined;
 }
 
-/** The blueprint line names the plan; it also identifies the goal created from it. */
-export function blueprintLine(cwd: string, slug: string): string {
-	const paths = planPaths(cwd, slug);
-	return `Execution blueprint: ${path.relative(cwd, paths.design)} (Design, Story Breakdown, Task Plan) and the task cards in ${path.relative(cwd, paths.tasks)}/. Read them before starting, follow the task dependencies, and update them when the plan changes.`;
+/** The stable part of the blueprint line also identifies goals made by older versions. */
+export function blueprintReference(cwd: string, slug: string): string {
+	return `Execution blueprint: ${path.relative(cwd, planPaths(cwd, slug).design)}`;
 }
 
 /**
@@ -265,7 +262,7 @@ export function buildGoalObjective(proposal: GoalProposal, cwd: string, slug: st
 	return [
 		"=== Goal ===",
 		`Objective: ${oneLine(proposal.objective)}`,
-		blueprintLine(cwd, slug),
+		`${blueprintReference(cwd, slug)} (Design, Story Breakdown). Read it before starting and follow its implementation order and acceptance criteria. If the plan has multiple milestones worth tracking and goal tasks are enabled, use set_goal_tasks to propose them from the plan before editing code.`,
 		`Success criteria: ${items(proposal.successCriteria).join("; ")}`,
 		`Boundaries: out of scope: ${items(proposal.outOfScope).join("; ")}`,
 		`Constraints: ${items(proposal.constraints).join("; ")}`,

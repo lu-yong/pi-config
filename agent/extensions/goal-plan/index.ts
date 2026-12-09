@@ -1,6 +1,6 @@
 /**
- * Plan mode for pi-goal-x: draft a design and task cards in 4 stages, then
- * hand the confirmed plan to pi-goal-x as a goal.
+ * Plan mode for pi-goal-x: draft a design in 3 stages, then hand the
+ * confirmed plan to pi-goal-x in this session or a fresh one.
  *
  *   /plan <topic>      start a plan, or feed new input to the current one
  *   /plan-cancel       stop drafting; the plan files stay on disk
@@ -25,17 +25,19 @@
  * logic, ../goal-x-rpc/rpc.ts the pi-goal-x client.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, parseSessionEntries, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { createGoal, type EventBus, focusedGoalObjective, goalCreationSettings, isGoalXLoaded } from "../goal-x-rpc/rpc.ts";
 import { gateDraftingToolCall } from "./guard.ts";
 import {
-	blueprintLine,
+	blueprintReference,
 	buildGoalObjective,
 	createPlan,
+	type ConfirmedPlan,
 	type ConfirmedSettings,
 	type DraftState,
 	type GoalProposal,
@@ -54,6 +56,9 @@ export const START_GOAL_COMMAND = "plan-start-goal";
 const SECTION_NAME = "goal-plan";
 const STATUS_KEY = "goal-plan";
 const MESSAGE_TYPE = "goal-plan";
+const KEEP_CONTEXT = "Yes, implement in this session";
+const CLEAR_CONTEXT = "Yes, clear context and implement";
+const KEEP_DRAFTING = "Keep drafting";
 
 /**
  * Why the confirmed objective would not do what the user confirmed under the
@@ -74,6 +79,35 @@ function settingsChange(
 	return undefined;
 }
 
+function approvedPlanMessage(cwd: string, slug: string): string {
+	return `Implement the approved plan in ${path.relative(cwd, planPaths(cwd, slug).design)}.`;
+}
+
+/** Read the destination without opening it for writes. A partial setup can be retried. */
+function savedHandoff(cwd: string, source: string, destination: string, plan: ConfirmedPlan): "unseeded" | "pending" | "handled" {
+	let entries;
+	try {
+		entries = parseSessionEntries(fs.readFileSync(destination, "utf8"));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return "unseeded";
+		throw error;
+	}
+	if (!entries.length) return "unseeded";
+	const header = entries[0];
+	if (header?.type !== "session" || header.parentSession !== source || header.cwd !== cwd) {
+		throw new Error("The saved implementation session no longer matches this plan's source session.");
+	}
+	const kickoff = approvedPlanMessage(cwd, plan.slug);
+	if (!entries.some((entry) => entry?.type === "message" && entry.message?.role === "user" && entry.message.content === kickoff)) return "unseeded";
+	const seed = entries.find((entry) => entry?.type === "custom" && entry.customType === STATE_ENTRY);
+	const initial = restoreDraftState(seed ? [seed] : []);
+	if (initial.phase !== "confirmed" || initial.slug !== plan.slug || initial.objective !== plan.objective) {
+		throw new Error("The saved implementation session no longer has this plan's confirmation.");
+	}
+	const current = restoreDraftState(SessionManager.inMemory(cwd, undefined, entries).getBranch());
+	return current.phase === "confirmed" && current.slug === plan.slug ? "pending" : "handled";
+}
+
 export default function goalPlan(pi: ExtensionAPI): void {
 	let state: DraftState = { phase: "idle" };
 	let sectionActive = false;
@@ -82,6 +116,7 @@ export default function goalPlan(pi: ExtensionAPI): void {
 	/** A hand-off found the session busy: try again, with the same intent, when the run that took over settles. */
 	let handoffOnSettle: { force: boolean } | undefined;
 	let handoffInFlight = false;
+	let freshSession: { destination?: string } | undefined;
 	let proposing = false;
 	/** Bumped when the session goes away, so a callback of the old session does nothing. */
 	let generation = 0;
@@ -96,11 +131,11 @@ export default function goalPlan(pi: ExtensionAPI): void {
 		ctx.ui.setStatus(STATUS_KEY, text);
 	};
 	const setState = (next: DraftState, ctx: ExtensionContext) => {
-		state = next;
 		pi.appendEntry(STATE_ENTRY, next);
+		state = next;
 		showStatus(ctx);
 	};
-	const restore = (ctx: ExtensionContext) => {
+	const restore = (ctx: ExtensionContext, announce = true) => {
 		generation++;
 		shutDown = false;
 		state = restoreDraftState(ctx.sessionManager.getBranch());
@@ -109,16 +144,29 @@ export default function goalPlan(pi: ExtensionAPI): void {
 		confirmingRun = false;
 		handoffOnSettle = undefined;
 		handoffInFlight = false;
+		freshSession = undefined;
 		proposing = false;
+		const source = ctx.sessionManager.getSessionFile();
+		if (source && state.phase === "confirmed" && state.handoffSession) {
+			try {
+				const replacement = savedHandoff(ctx.cwd, source, state.handoffSession, state);
+				if (replacement === "handled") {
+					setState({ phase: "idle" }, ctx);
+					return;
+				}
+			} catch {
+				// Keep the confirmation. The retry command reports the error if it persists.
+			}
+		}
 		showStatus(ctx);
-		if (state.phase === "confirmed" && ctx.hasUI) {
-			ctx.ui.notify(`A confirmed plan has no goal yet. Run /${START_GOAL_COMMAND} to create it.`, "info");
+		if (announce && state.phase === "confirmed" && ctx.hasUI) {
+			ctx.ui.notify(`A confirmed plan is waiting to finish its handoff. Run /${START_GOAL_COMMAND} to continue.`, "info");
 		}
 	};
 	const planDir = (ctx: ExtensionContext, slug: string) => path.relative(ctx.cwd, planPaths(ctx.cwd, slug).root);
 
 	pi.registerCommand("plan", {
-		description: "Draft a plan (design + task cards) in 4 stages, then hand it to pi-goal-x as a goal. With a plan in progress, the text is new input for it.",
+		description: "Draft a design in 3 stages, then hand it to pi-goal-x as a goal. With a plan in progress, the text is new input for it.",
 		handler: async (args, ctx) => {
 			const topic = args.trim();
 			if (!ctx.isIdle()) {
@@ -126,7 +174,7 @@ export default function goalPlan(pi: ExtensionAPI): void {
 				return;
 			}
 			if (state.phase === "confirmed") {
-				ctx.ui.notify(`The confirmed plan ${planDir(ctx, state.slug)} has no goal yet. Run /${START_GOAL_COMMAND} first, or /plan-cancel to drop it.`, "warning");
+				ctx.ui.notify(`The confirmed plan ${planDir(ctx, state.slug)} is waiting to finish its handoff. Run /${START_GOAL_COMMAND} first, or /plan-cancel to drop it.`, "warning");
 				return;
 			}
 			if (!topic) {
@@ -176,7 +224,7 @@ export default function goalPlan(pi: ExtensionAPI): void {
 	 * already is it. Without `force`, a request that went out earlier without
 	 * an answer is not repeated: the goal may exist without being focused.
 	 */
-	const startGoal = async (ctx: ExtensionContext, force: boolean) => {
+	const startGoal = async (ctx: ExtensionCommandContext, force: boolean) => {
 		if (state.phase !== "confirmed") {
 			ctx.ui.notify("No confirmed plan is waiting for a goal.", "info");
 			return;
@@ -187,19 +235,64 @@ export default function goalPlan(pi: ExtensionAPI): void {
 			ctx.ui.notify("The goal is created once the current run settles.", "info");
 		};
 		if (!ctx.isIdle()) return deferUntilSettled();
-		const confirmed = state;
-		const marker = blueprintLine(ctx.cwd, confirmed.slug);
+		const { clearContext, handoffSession, ...confirmed } = state;
 		const mine = generation;
-		const sessionId = ctx.sessionManager.getSessionId();
 		handoffInFlight = true;
 		try {
+			if (clearContext) {
+				const parentSession = ctx.sessionManager.getSessionFile();
+				if (!parentSession) {
+					ctx.ui.notify("Clearing context requires a saved session so the drafting history can be recovered.", "warning");
+					return;
+				}
+				const kickoff = approvedPlanMessage(ctx.cwd, confirmed.slug);
+				const options: NonNullable<Parameters<ExtensionCommandContext["switchSession"]>[1]> = {
+					withSession: async (replacement) => {
+						await replacement.sendUserMessage(`/${START_GOAL_COMMAND}${force ? " force" : ""}`, { expandPromptTemplates: true });
+					},
+				};
+				try {
+					const saved = handoffSession ? savedHandoff(ctx.cwd, parentSession, handoffSession, confirmed) : undefined;
+					if (saved === "handled") {
+						setState({ phase: "idle" }, ctx);
+						ctx.ui.notify("The plan has already been handed off to its implementation session.", "info");
+						return;
+					}
+					const reservation: { destination?: string } = {};
+					const resumeSaved = saved === "pending" && handoffSession;
+					if (!resumeSaved) freshSession = reservation;
+					const result = resumeSaved
+						? await ctx.switchSession(resumeSaved, options)
+						: await ctx.newSession({
+							...options,
+							parentSession,
+							setup: async (session) => {
+								if (!reservation.destination || reservation.destination !== session.getSessionFile()) {
+									throw new Error("The drafting session could not save the handoff.");
+								}
+								session.appendCustomEntry(STATE_ENTRY, confirmed);
+								// The user message persists the confirmation, even if goal creation fails.
+								session.appendMessage({ role: "user", content: kickoff, timestamp: Date.now() });
+							},
+						});
+					if (result.cancelled && mine === generation) {
+						ctx.ui.notify(`Session switch cancelled. Run /${START_GOAL_COMMAND} to retry.`, "warning");
+					}
+				} catch (error) {
+					if (mine !== generation) throw error;
+					ctx.ui.notify(`Could not open the implementation session: ${error instanceof Error ? error.message : String(error)}. Run /${START_GOAL_COMMAND} to retry.`, "error");
+				}
+				return;
+			}
+			const marker = blueprintReference(ctx.cwd, confirmed.slug);
+			const sessionId = ctx.sessionManager.getSessionId();
 			const existing = await focusedGoalObjective(events, sessionId);
 			if (mine !== generation) return;
 			if (!existing.ok) {
 				ctx.ui.notify(`Could not create the goal: pi-goal-x did not answer whether the plan's goal already exists. Run /${START_GOAL_COMMAND} to retry.`, "warning");
 				return;
 			}
-			if (existing.objective?.includes(marker)) {
+			if (existing.objective?.split("\n").some((line) => line.startsWith(`${marker} `))) {
 				setState({ phase: "idle" }, ctx);
 				ctx.ui.notify("The goal for this plan already exists and is focused.", "info");
 				return;
@@ -245,7 +338,10 @@ export default function goalPlan(pi: ExtensionAPI): void {
 				: `Fix the cause, then run /${START_GOAL_COMMAND} again.`;
 			ctx.ui.notify(`Could not create the goal: ${result.message} ${retry}`, "warning");
 		} finally {
-			if (mine === generation) handoffInFlight = false;
+			if (mine === generation) {
+				freshSession = undefined;
+				handoffInFlight = false;
+			}
 		}
 	};
 
@@ -259,7 +355,7 @@ export default function goalPlan(pi: ExtensionAPI): void {
 		label: "Propose Plan Goal",
 		description: "Finish plan drafting: show the goal contract to the user for confirmation. On confirmation a pi-goal-x goal is created with the plan as its execution blueprint.",
 		promptSnippet: "Finish /plan drafting by proposing the goal contract for user confirmation.",
-		promptGuidelines: ["Use propose_plan_goal only during /plan drafting, after the design and task cards are written. Call it on its own, not together with other tools."],
+		promptGuidelines: ["Use propose_plan_goal only during /plan drafting, after the design and story breakdown are written. Call it on its own, not together with other tools."],
 		// It asks the user and ends the run: never callable from codemode scripts,
 		// and never run alongside other tools of the same batch.
 		exposure: "model-only",
@@ -292,16 +388,22 @@ export default function goalPlan(pi: ExtensionAPI): void {
 				: settings.contractsDisabled
 					? `\n\nCompletion contracts are disabled in pi-goal-x (disableContracts): the verification contract is left out and this command will not run:\n  ${command}`
 					: `\n\npi-goal-x will run this command itself before the completion audit:\n  ${command}`;
+			const canClearContext = ctx.sessionManager.getSessionFile() !== undefined;
+			const choices = [KEEP_CONTEXT, ...(canClearContext ? [CLEAR_CONTEXT] : []), KEEP_DRAFTING];
 			proposing = true;
-			let confirmed: boolean;
+			let choice: string | undefined;
 			try {
-				confirmed = await ctx.ui.confirm("Create this goal and start implementing it?", `${objective}${commandNote}`, signal ? { signal } : undefined);
+				choice = await ctx.ui.select(
+					`Create this goal and start implementing it?\n\n${objective}${commandNote}`,
+					choices,
+					{ signal, blockedKind: "permission" },
+				);
 			} finally {
 				proposing = false;
 			}
 			if (signal?.aborted) return fail("The run was cancelled while waiting for confirmation; the plan is still being drafted.");
 			if (state.phase !== "drafting") return fail("The plan changed while waiting for confirmation; nothing was created.");
-			if (!confirmed) {
+			if (choice !== KEEP_CONTEXT && !(choice === CLEAR_CONTEXT && canClearContext)) {
 				return {
 					content: [{ type: "text" as const, text: "The user did not confirm the goal. Keep drafting: ask what to change, update the plan, then propose again." }],
 					details: { confirmed: false },
@@ -311,7 +413,10 @@ export default function goalPlan(pi: ExtensionAPI): void {
 				contractsDisabled: settings.contractsDisabled,
 				...(settings.objectiveMaxChars ? { objectiveMaxChars: settings.objectiveMaxChars } : {}),
 			};
-			setState({ phase: "confirmed", slug: state.slug, topic: state.topic, objective, confirmedWith }, ctx);
+			setState({
+				phase: "confirmed", slug: state.slug, topic: state.topic, objective, confirmedWith,
+				...(choice === CLEAR_CONTEXT ? { clearContext: true } : {}),
+			}, ctx);
 			confirmingRun = true;
 			return {
 				content: [{ type: "text" as const, text: "Confirmed. Plan drafting has ended; the goal is created when this response ends. Stop here without further tool calls." }],
@@ -367,14 +472,21 @@ export default function goalPlan(pi: ExtensionAPI): void {
 		if (state.phase === "confirmed") void pi.sendUserMessage(`/${START_GOAL_COMMAND}${force ? " force" : ""}`, { expandPromptTemplates: true });
 	});
 
-	pi.on("session_start", async (_event, ctx) => restore(ctx));
+	pi.on("session_start", async (event, ctx) => restore(ctx, event.reason !== "new"));
 	pi.on("session_tree", async (_event, ctx) => restore(ctx));
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event, ctx) => {
+		// Pi reserves the file before shutdown and seeds it afterward. Keep the
+		// source approval until the destination has taken over, including on retry.
+		if (freshSession && event.reason === "new" && event.targetSessionFile && state.phase === "confirmed") {
+			setState({ ...state, handoffSession: event.targetSessionFile }, ctx);
+			freshSession.destination = event.targetSessionFile;
+		}
 		generation++;
 		shutDown = true;
 		confirmingRun = false;
 		handoffOnSettle = undefined;
 		handoffInFlight = false;
+		freshSession = undefined;
 		proposing = false;
 	});
 }

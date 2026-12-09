@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { GOAL_RPC_REPLY_PREFIX, GOAL_RPC_REQUEST } from "../goal-x-rpc/rpc.ts";
 import goalPlan, { PROPOSE_TOOL, START_GOAL_COMMAND } from "./index.ts";
@@ -19,24 +19,43 @@ afterEach(() => {
 });
 
 type GoalXMode = "answer" | "refuse" | "silent" | "absent";
+type Entry = { type: string; customType?: string; data?: unknown; message?: unknown };
+type HarnessOptions = {
+	choice?: "clear" | "draft";
+	goalX?: GoalXMode;
+	objectiveMaxChars?: number;
+	disableContracts?: boolean;
+	focusedObjective?: string;
+	failAfterCreate?: boolean;
+	cancelNewSession?: boolean;
+	failFreshSession?: "before-persistence" | "after-persistence";
+	ephemeral?: boolean;
+	storage?: SessionManager;
+	cwd?: string;
+	sessionId?: string;
+};
 
 /**
  * Pi stand-in. Like Pi 1.8.0, a prompt sent while agent_settled is being
  * delivered runs only after every settle handler has returned, and an
  * extension command runs without a model request.
  */
-function harness(initial: { confirm?: boolean; goalX?: GoalXMode; objectiveMaxChars?: number; disableContracts?: boolean; focusedObjective?: string; failAfterCreate?: boolean } = {}) {
+function harness(initial: HarnessOptions = {}) {
 	const options = { ...initial };
-	const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "goal-plan-adapter-")));
-	temp.push(cwd);
+	const cwd = options.cwd ?? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "goal-plan-adapter-")));
+	if (!options.cwd) temp.push(cwd);
+	const sessionId = options.sessionId ?? "s1";
+	const sessionFile = options.ephemeral ? undefined : options.storage?.getSessionFile() ?? path.join(cwd, `${sessionId}.jsonl`);
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, Handler>();
 	const tools = new Map<string, any>();
-	const branch: Array<{ type: string; customType?: string; data?: unknown }> = [];
+	const branch: Entry[] = options.storage?.getBranch() ?? [];
+	const replacements: Array<{ parent: string; file: string; branch: Entry[] }> = [];
+	const resumed: string[] = [];
 	const sent: Array<{ message: any; options: any }> = [];
 	const notices: Array<[string, string]> = [];
 	const statuses: Array<string | undefined> = [];
-	const confirms: Array<{ title: string; message: string; opts: any }> = [];
+	const confirms: Array<{ title: string; choices: string[]; opts: any }> = [];
 	const events = createEventBus();
 	const rpc: any[] = [];
 	let goalX: GoalXMode = options.goalX ?? "answer";
@@ -72,19 +91,62 @@ function harness(initial: { confirm?: boolean; goalX?: GoalXMode; objectiveMaxCh
 	const deferred: string[] = [];
 	const userMessages: Array<{ text: string; options: any }> = [];
 	let idle = true;
+	const runReplacement = async (storage: SessionManager, reason: "new" | "resume", withSession: (replacement: any) => Promise<void>) => {
+		const next = harness({ ...options, cwd, storage, sessionId: "s2", goalX, focusedObjective: undefined });
+		await next.event("session_start", { reason });
+		await withSession({ sendUserMessage: (text: string) => {
+			const [name, ...args] = text.slice(1).split(" ");
+			return next.command(name, args.join(" "));
+		} });
+		rpc.push(...next.rpc);
+		notices.push(...next.notices);
+		return next.branch;
+	};
 	const ctx: any = {
 		cwd,
 		hasUI: true,
 		isIdle: () => idle,
 		abort: () => { aborts++; },
-		sessionManager: { getBranch: () => branch, getSessionId: () => "s1" },
+		sessionManager: { getBranch: () => branch, getSessionId: () => sessionId, getSessionFile: () => sessionFile },
+		newSession: async ({ parentSession, setup, withSession }: any) => {
+			if (options.cancelNewSession) return { cancelled: true };
+			assert.equal(settling, false, "the switch may only run after the settled handlers");
+			const storage = SessionManager.create(cwd, cwd, { parentSession });
+			const file = storage.getSessionFile()!;
+			await event("session_shutdown", { reason: "new", targetSessionFile: file });
+			const failure = options.failFreshSession;
+			options.failFreshSession = undefined;
+			if (failure === "before-persistence") {
+				await setup({
+					getSessionFile: () => file,
+					appendCustomEntry: storage.appendCustomEntry.bind(storage),
+					appendMessage: () => {
+						const prefix = [storage.getHeader(), ...storage.getEntries()].map((entry) => JSON.stringify(entry)).join("\n");
+						fs.writeFileSync(file, `${prefix}\n{`);
+						throw new Error("replacement write failed");
+					},
+				});
+			}
+			await setup(storage);
+			if (failure === "after-persistence") throw new Error("replacement bind failed");
+			const nextBranch = await runReplacement(storage, "new", withSession);
+			replacements.push({ parent: parentSession, file, branch: nextBranch });
+			return { cancelled: false };
+		},
+		switchSession: async (file: string, { withSession }: any) => {
+			resumed.push(file);
+			await event("session_shutdown", { reason: "resume", targetSessionFile: file });
+			await runReplacement(SessionManager.open(file), "resume", withSession);
+			return { cancelled: false };
+		},
 		ui: {
 			notify: (message: string, level: string) => notices.push([message, level]),
 			setStatus: (_key: string, text: string | undefined) => statuses.push(text),
-			confirm: async (title: string, message: string, opts: any) => {
-				confirms.push({ title, message, opts });
+			select: async (title: string, choices: string[], opts: any) => {
+				confirms.push({ title, choices, opts });
 				if (confirmGate) await confirmGate;
-				return options.confirm ?? true;
+				if (options.choice === "clear") return choices.find((choice) => choice.startsWith("Yes, clear context"));
+				return options.choice === "draft" ? choices.at(-1) : choices[0];
 			},
 		},
 	};
@@ -96,7 +158,10 @@ function harness(initial: { confirm?: boolean; goalX?: GoalXMode; objectiveMaxCh
 		on: (name: string, handler: Handler) => handlers.set(name, handler),
 		registerCommand: (name: string, command: { handler: Handler }) => commands.set(name, command.handler),
 		registerTool: (tool: any) => tools.set(tool.name, tool),
-		appendEntry: (customType: string, data: unknown) => branch.push({ type: "custom", customType, data }),
+		appendEntry: (customType: string, data: unknown) => {
+			options.storage?.appendCustomEntry(customType, data);
+			branch.push({ type: "custom", customType, data });
+		},
 		sendMessage: (message: unknown, sendOptions: unknown) => sent.push({ message, options: sendOptions }),
 		sendUserMessage: async (text: string, sendOptions: any) => {
 			userMessages.push({ text, options: sendOptions });
@@ -130,8 +195,9 @@ function harness(initial: { confirm?: boolean; goalX?: GoalXMode; objectiveMaxCh
 	const latestState = () => branch.filter((entry) => entry.customType === STATE_ENTRY).at(-1)?.data as any;
 	const plan = () => path.join(".pi", "plans", latestState().slug);
 	return {
-		cwd, branch, sent, notices, statuses, confirms, rpc, userMessages, tools, handlers, commands,
+		cwd, branch, replacements, resumed, sent, notices, statuses, confirms, rpc, userMessages, tools, handlers, commands,
 		command, event, propose, section, settle, latestState, plan,
+		allowNewSession: () => { options.cancelNewSession = false; },
 		setIdle: (value: boolean) => { idle = value; },
 		setGoalX: (mode: GoalXMode) => { goalX = mode; },
 		setFocusedObjective: (objective: string | undefined) => { focusedObjective = objective; },
@@ -177,8 +243,7 @@ test("/plan starts a draft: skeleton, persisted state, status, prompt section an
 	await h.event("session_start");
 	await h.command("plan", "Add CSV export");
 	const root = path.join(h.cwd, h.plan());
-	assert.ok(fs.existsSync(path.join(root, "design.md")));
-	assert.ok(fs.statSync(path.join(root, "tasks")).isDirectory());
+	assert.deepEqual(fs.readdirSync(root), ["design.md"]);
 	assert.match(h.statuses.at(-1)!, /^plan: \d{8}-\d{6}-add-csv-export$/);
 	assert.match(h.sent[0].message.content, /Start a new plan/);
 	assert.deepEqual(h.sent[0].options, { triggerTurn: true });
@@ -246,8 +311,8 @@ test("with completion contracts disabled in pi-goal-x, the confirmation says the
 	const h = harness({ disableContracts: true });
 	await readyToPropose(h);
 	await h.propose({ ...contract, verificationContract: "Verify command: `npm test`" });
-	assert.match(h.confirms[0].message, /disableContracts\): the verification contract is left out and this command will not run:\n {2}npm test$/);
-	assert.ok(!h.confirms[0].message.includes("Verification contract:"), "the objective carries no contract");
+	assert.match(h.confirms[0].title, /disableContracts\): the verification contract is left out and this command will not run:\n {2}npm test$/);
+	assert.ok(!h.confirms[0].title.includes("Verification contract:"), "the objective carries no contract");
 });
 
 test("a hand-off under changed pi-goal-x settings goes back to drafting instead of creating the goal", async () => {
@@ -283,7 +348,7 @@ test("the confirmation shows a command pi-goal-x will run, and gets the run's ab
 	await readyToPropose(h);
 	const controller = new AbortController();
 	await h.propose({ ...contract, verificationContract: "Verify command: `npm test`" }, controller.signal);
-	assert.match(h.confirms[0].message, /will run this command itself before the completion audit:\n {2}npm test$/);
+	assert.match(h.confirms[0].title, /will run this command itself before the completion audit:\n {2}npm test$/);
 	assert.equal(h.confirms[0].opts.signal, controller.signal);
 });
 
@@ -292,7 +357,8 @@ test("a confirmed proposal hands off after settling, even when later settle hand
 	await readyToPropose(h);
 	const result = await h.propose(contract);
 	assert.equal(result.terminate, true);
-	assert.match(h.confirms[0].message, /^=== Goal ===\nObjective: Add CSV export\nExecution blueprint: /);
+	assert.match(h.confirms[0].title, /\n\n=== Goal ===\nObjective: Add CSV export\nExecution blueprint: /);
+	assert.deepEqual(h.confirms[0].choices, ["Yes, implement in this session", "Yes, clear context and implement", "Keep drafting"]);
 	assert.deepEqual(h.latestState(), { phase: "confirmed", slug: h.latestState().slug, topic: "x", objective: result.details.objective, confirmedWith: { contractsDisabled: false } });
 	assert.equal((await h.section())["goal-plan"], null, "the drafting section is removed once");
 
@@ -307,6 +373,117 @@ test("a confirmed proposal hands off after settling, even when later settle hand
 
 	await h.settle();
 	assert.equal(h.rpc.length, 4, "the goal is created only once");
+});
+
+test("clearing context carries only the approved plan to a fresh session and starts the goal there", async () => {
+	const h = harness({ choice: "clear" });
+	h.branch.push({ type: "message", message: { role: "user", content: "Earlier exploration" } });
+	await readyToPropose(h);
+	const design = path.join(h.plan(), "design.md");
+	const result = await h.propose(contract);
+	assert.equal(h.latestState().clearContext, true);
+	assert.equal(h.replacements.length, 0);
+
+	assert.equal(await h.settle(), 0);
+	const [replacement] = h.replacements;
+	assert.equal(replacement.parent, path.join(h.cwd, "s1.jsonl"));
+	const messages = replacement.branch.filter((entry) => entry.type === "message");
+	assert.equal(messages.length, 1);
+	assert.partialDeepStrictEqual(messages[0].message, { role: "user", content: `Implement the approved plan in ${design}.` });
+	assert.deepEqual(h.rpc.map((request) => [request.method, request.sessionId]), [
+		["settings", "s1"], ["snapshot", "s2"], ["settings", "s2"], ["action", "s2"],
+	]);
+	assert.equal(h.rpc.at(-1).params.args, result.details.objective);
+	assert.equal(h.latestState().handoffSession, replacement.file);
+	assert.equal(h.branch[0].type, "message", "the draft history remains in the parent session");
+	await h.event("session_start", { reason: "resume" });
+	assert.deepEqual(h.latestState(), { phase: "idle" });
+	await h.command(START_GOAL_COMMAND);
+	assert.equal(h.rpc.filter((request) => request.method === "action").length, 1);
+});
+
+test("a cancelled fresh session is retried in a fresh session after reload", async () => {
+	const h = harness({ choice: "clear", cancelNewSession: true });
+	await readyToPropose(h);
+	await h.propose(contract);
+	await h.settle();
+	assert.match(h.notices.at(-1)![0], /Session switch cancelled/);
+	assert.equal(h.latestState().clearContext, true);
+	assert.equal(h.rpc.filter((request) => request.method === "action").length, 0);
+
+	await h.event("session_shutdown", { reason: "reload" });
+	await h.event("session_start", { reason: "reload" });
+	h.allowNewSession();
+	await h.command(START_GOAL_COMMAND);
+	assert.equal(h.replacements.length, 1);
+	assert.equal(h.rpc.at(-1).sessionId, "s2");
+	assert.equal(h.rpc.at(-1).method, "action");
+});
+
+test("a refused goal stays confirmed in the replacement session and retries there", async () => {
+	const h = harness({ choice: "clear", goalX: "refuse" });
+	await readyToPropose(h);
+	await h.propose(contract);
+	await h.settle();
+	assert.match(h.notices.at(-1)![0], /Could not create the goal: refused/);
+	assert.equal(h.latestState().handoffSession, h.replacements[0].file);
+
+	const replacement = harness({ cwd: h.cwd, sessionId: "s2" });
+	replacement.branch.push(...h.replacements[0].branch);
+	await replacement.event("session_start", { reason: "reload" });
+	assert.equal(replacement.latestState().phase, "confirmed");
+	assert.equal(replacement.latestState().clearContext, undefined);
+	await replacement.command(START_GOAL_COMMAND);
+	assert.equal(replacement.replacements.length, 0);
+	assert.equal(replacement.rpc.at(-1).sessionId, "s2");
+	assert.equal(replacement.rpc.at(-1).method, "action");
+	assert.deepEqual(replacement.latestState(), { phase: "idle" });
+});
+
+test("retry after an incomplete replacement write creates one goal in a new session", async () => {
+	const h = harness({ choice: "clear", failFreshSession: "before-persistence" });
+	await readyToPropose(h);
+	await h.propose(contract);
+	await assert.rejects(h.settle(), /replacement write failed/);
+	const incomplete = h.latestState().handoffSession;
+	assert.ok(incomplete);
+	assert.equal(h.rpc.filter((request) => request.method === "action").length, 0);
+
+	await h.event("session_start", { reason: "resume" });
+	await h.command(START_GOAL_COMMAND);
+	assert.equal(h.resumed.length, 0);
+	assert.equal(h.replacements.length, 1);
+	assert.notEqual(h.replacements[0].file, incomplete);
+	assert.equal(h.rpc.filter((request) => request.method === "action").length, 1);
+});
+
+test("retry after persisting a replacement resumes that session and creates one goal", async () => {
+	const h = harness({ choice: "clear", failFreshSession: "after-persistence" });
+	await readyToPropose(h);
+	await h.propose(contract);
+	await assert.rejects(h.settle(), /replacement bind failed/);
+	const saved = h.latestState().handoffSession;
+	assert.ok(saved);
+	assert.equal(h.rpc.filter((request) => request.method === "action").length, 0);
+
+	await h.event("session_start", { reason: "resume" });
+	await h.command(START_GOAL_COMMAND);
+	assert.deepEqual(h.resumed, [saved]);
+	assert.equal(h.replacements.length, 0);
+	assert.equal(h.rpc.filter((request) => request.method === "action").length, 1);
+	await h.event("session_start", { reason: "resume" });
+	assert.deepEqual(h.latestState(), { phase: "idle" });
+});
+
+test("an ephemeral session offers approval in place and keeps the existing conversation", async () => {
+	const h = harness({ ephemeral: true });
+	await readyToPropose(h);
+	await h.propose(contract);
+	assert.deepEqual(h.confirms[0].choices, ["Yes, implement in this session", "Keep drafting"]);
+	await h.settle();
+	assert.equal(h.replacements.length, 0);
+	assert.equal(h.rpc.at(-1).method, "action");
+	assert.equal(h.rpc.at(-1).sessionId, "s1");
 });
 
 test("after confirmation every further tool call of that run is blocked and asks to terminate", async () => {
@@ -351,7 +528,7 @@ test("only one proposal can wait for confirmation at a time", async () => {
 });
 
 test("declining or cancelling keeps drafting", async () => {
-	const declined = harness({ confirm: false });
+	const declined = harness({ choice: "draft" });
 	await readyToPropose(declined);
 	const result = await declined.propose(contract);
 	assert.equal(result.terminate, undefined);
@@ -512,11 +689,12 @@ test("a refused goal-direct clears the sent mark so a plain retry resends", asyn
 	assert.deepEqual(h.latestState(), { phase: "idle" });
 });
 
-test("an already created goal for the plan is recognized instead of duplicated", async () => {
+test("an already created goal for the plan is recognized even with the old blueprint wording", async () => {
 	const h = harness();
 	await readyToPropose(h);
 	const { details } = await h.propose(contract);
-	const preset = harness({ focusedObjective: details.objective });
+	const oldObjective = details.objective.replace(/\(Design, Story Breakdown\).*/, "(Design, Story Breakdown, Task Plan) and the task cards in tasks/.");
+	const preset = harness({ focusedObjective: oldObjective });
 	preset.branch.push(...h.branch);
 	await preset.event("session_start");
 	await preset.command(START_GOAL_COMMAND);
@@ -536,7 +714,7 @@ test("a confirmed plan survives a reload and is announced, without handing off b
 	assert.equal(h.rpc.filter((request) => request.method === "action").length, 0, "the confirming run is gone");
 
 	await h.command("plan", "y");
-	assert.match(h.notices.at(-1)![0], /has no goal yet/, "a new plan waits for the confirmed one");
+	assert.match(h.notices.at(-1)![0], /waiting to finish its handoff/, "a new plan waits for the confirmed one");
 	await h.command(START_GOAL_COMMAND);
 	assert.deepEqual(h.latestState(), { phase: "idle" });
 });

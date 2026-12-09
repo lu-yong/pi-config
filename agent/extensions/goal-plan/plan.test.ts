@@ -56,8 +56,8 @@ test("createPlan makes an exclusive directory with a skeleton; same-second plans
 	assert.equal(first, "20260102-030405");
 	assert.equal(second, "20260102-030405-2");
 	const paths = planPaths(cwd, first);
-	assert.ok(fs.statSync(paths.tasks).isDirectory());
-	assert.equal(fs.readFileSync(paths.design, "utf8"), "# 导出报表\n\n## Design\n\n## Story Breakdown\n\n## Task Plan\n");
+	assert.deepEqual(fs.readdirSync(paths.root), ["design.md"]);
+	assert.equal(fs.readFileSync(paths.design, "utf8"), "# 导出报表\n\n## Design\n\n## Story Breakdown\n");
 	assert.equal(realPlanRoot(cwd, first), paths.root);
 });
 
@@ -101,25 +101,19 @@ test("createPlan refuses a .pi or .pi/plans that is a link, wherever it points",
 	assert.deepEqual(fs.readdirSync(path.join(inside, "src")), []);
 });
 
-test("a plan is finished only with content in every section and a card for every listed task", () => {
+test("a plan is finished when its design and story breakdown both have content", () => {
 	const cwd = makeCwd();
 	const slug = createPlan(cwd, "x", new Date());
 	const paths = planPaths(cwd, slug);
-	assert.match(planProblem(paths, cwd)!, /no content under: ## Design, ## Story Breakdown, ## Task Plan/);
+	assert.match(planProblem(paths, cwd)!, /no content under: ## Design, ## Story Breakdown/);
 
-	fs.appendFileSync(paths.design, "Use the exporter.\n");
-	assert.match(planProblem(paths, cwd)!, /no content under: ## Design, ## Story Breakdown/, "only the last section has the line");
+	fs.appendFileSync(paths.design, "- Export the report.\n");
+	assert.match(planProblem(paths, cwd)!, /no content under: ## Design.$/);
 
 	writeFinishedPlan(cwd, slug);
 	assert.equal(planProblem(paths, cwd), undefined);
-
-	fs.rmSync(path.join(paths.tasks, "task-02.md"));
-	assert.match(planProblem(paths, cwd)!, /task-02\.md/);
-	fs.writeFileSync(path.join(paths.tasks, "task-02.md"), "# task-02\n");
-	assert.match(planProblem(paths, cwd)!, /missing or empty.*task-02\.md/, "a card with only a heading is empty");
-
-	fs.writeFileSync(paths.design, "## Design\nx\n## Story Breakdown\ny\n## Task Plan\nTBD\n");
-	assert.match(planProblem(paths, cwd)!, /lists no tasks/);
+	fs.appendFileSync(paths.design, "\n## Task Plan\n| task-01 |\n");
+	assert.equal(planProblem(paths, cwd), undefined, "older plans can still be confirmed without their task cards");
 	fs.rmSync(paths.design);
 	assert.match(planProblem(paths, cwd)!, /is missing/);
 });
@@ -161,7 +155,7 @@ test("the goal objective uses pi-goal-x's block shape, one line per field, and k
 	assert.deepEqual(objective.split("\n"), [
 		"=== Goal ===",
 		"Objective: Add CSV export",
-		`Execution blueprint: ${path.join(".pi", "plans", "p1", "design.md")} (Design, Story Breakdown, Task Plan) and the task cards in ${path.join(".pi", "plans", "p1", "tasks")}/. Read them before starting, follow the task dependencies, and update them when the plan changes.`,
+		`Execution blueprint: ${path.join(".pi", "plans", "p1", "design.md")} (Design, Story Breakdown). Read it before starting and follow its implementation order and acceptance criteria. If the plan has multiple milestones worth tracking and goal tasks are enabled, use set_goal_tasks to propose them from the plan before editing code.`,
 		"Success criteria: Download works; Tests pass",
 		"Boundaries: out of scope: PDF export",
 		"Constraints: No new dependencies",
