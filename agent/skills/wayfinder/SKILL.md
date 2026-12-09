@@ -1,6 +1,6 @@
 ---
 name: wayfinder
-description: Plan foggy, multi-session work as a local decision map of Tickets on taskmd, then resolve one Ticket at a time until the route to the destination is clear. Personal Wayfinder variant — no team claim flow, taskmd backend only, separate from Planning Files Runtime.
+description: Plan foggy, multi-session work as a local decision map of Tickets on taskmd, then resolve one Ticket at a time until the route to the destination is clear. Personal Wayfinder variant — no team claim flow, taskmd backend only, separate from plan drafting and goal execution.
 ---
 
 # Personal Wayfinder
@@ -14,7 +14,7 @@ This is a **Personal Wayfinder**:
 - keeps the original decision-oriented method
 - removes team collaboration ceremony
 - uses **taskmd as an explicit backend** (not built-in, not swapped silently)
-- stays **separate from Planning Files Runtime** (`.pi/planning/`)
+- stays **separate from plan drafting and goal execution** (`/plan`, `.pi/plans/`, pi-goal-x)
 - recommends only capabilities available in the current agent/repo environment
 
 ## Plan, don't do
@@ -33,9 +33,9 @@ Not allowed by default:
 
 - production implementation of the destination
 - turning Tickets into a build backlog
-- silently expanding into Planning Files Runtime execution
+- silently expanding into plan drafting or goal execution
 
-When remaining work is mostly "how to implement", exit Wayfinder and hand off to implementation planning (`/plan-goal-set`, `/plan-goal-impl`, or ordinary coding).
+When remaining work is mostly "how to implement", exit Wayfinder and hand off to implementation planning (`/plan`, `/goal`, or ordinary coding).
 
 ## Core objects
 
@@ -46,7 +46,7 @@ When remaining work is mostly "how to implement", exit Wayfinder and hand off to
 | **Frontier** | Unblocked pending Tickets under the Active Map |
 | **Current Ticket** | The single Ticket this session is advancing |
 | **Wayfinder Workspace** | Per-repo local storage at `.pi/wayfinder/` |
-| **Planning Task** | Implementation work under `.pi/planning/` — different system |
+| **Plan task** | Implementation work under `.pi/plans/<plan>/tasks/` — different system |
 
 Human-facing prose always says **Ticket**, never "task", except when quoting literal taskmd CLI objects/commands.
 
@@ -74,7 +74,7 @@ Details of CLI flags, tags, filters, and templates live in [TASKMD-CONVENTION.md
 
 - Path: `<session $PWD>/.pi/wayfinder/`
 - taskmd ticket dir: `<session $PWD>/.pi/wayfinder/tickets/`
-- **Session-cwd anchoring**: ALWAYS anchor `.pi/wayfinder/` and `.pi/wayfinder/tickets/` to the **current Pi session working directory (`$PWD`)** — the exact same base directory where `.pi/planning/` lives so `/wayfinder handoff` can bridge into Planning Files Runtime.
+- **Session-cwd anchoring**: ALWAYS anchor `.pi/wayfinder/` and `.pi/wayfinder/tickets/` to the **current Pi session working directory (`$PWD`)** — the same base directory where `/plan` keeps `.pi/plans/`.
 - **Forbidden locations**:
   - NEVER create `.pi/wayfinder/` in a parent directory (even when `git rev-parse --show-toplevel` is higher than session `$PWD`).
   - NEVER create `.pi/wayfinder/` in a subdirectory (never `cd` into a subproject before creating or running `taskmd`).
@@ -212,7 +212,7 @@ Fog is formal. Out of Scope is formal. Neither is a junk drawer.
 6. **Parent = membership; Dependency = ordering**
 7. **No silent tracker fallback**
 8. **No silent destination invention**
-9. **Session-cwd Workspace Anchoring** — every `taskmd` read and mutation must explicitly target `<session $PWD>/.pi/wayfinder/tickets` (same base directory as `.pi/planning/`)
+9. **Session-cwd Workspace Anchoring** — every `taskmd` read and mutation must explicitly target `<session $PWD>/.pi/wayfinder/tickets` (same base directory as `.pi/plans/`)
 
 Parallel **read-only** sub-agents are allowed for research if all results merge back into the same Current Ticket / Map.
 
@@ -276,8 +276,8 @@ Exit Wayfinder when all are true:
 Then:
 
 - summarize the route for the user
-- for Planning Files Runtime, use `/wayfinder handoff` to check every Ticket and pass the Map to `/plan-goal-set` drafting
-- for other implementation workflows, finish the Active Map and pass on the route
+- finish the Active Map and pass on the route: Destination, Decisions So Far, Out of Scope and each completed Ticket's Resolution
+- suggest `/plan <route summary>` to draft the implementation plan, or `/goal` / ordinary coding for small work
 
 ## Invocation surface
 
@@ -293,7 +293,6 @@ Thin prompt shortcut: `/wayfinder` (see `pi/agent/prompts/wayfinder.md`).
 | `/wayfinder work` | Advance one Current Ticket |
 | `/wayfinder status` | Report state only; no mutation |
 | `/wayfinder ui` | Open taskmd Web UI in a dedicated Herdr pane for human inspection |
-| `/wayfinder handoff [full Map title]` | Start goal drafting from the Active Map, or select a completed Map by title |
 
 Smart entry routing:
 
@@ -309,13 +308,13 @@ Smart entry routing:
 |---|---|
 | Personal Wayfinder | Decision map while foggy |
 | taskmd | Local backend + human Web UI |
-| Planning Files Runtime | Execution-phase progress after decisions are clear |
+| `/plan` (goal-plan) + pi-goal-x | Implementation plan and goal execution after decisions are clear |
 | `grill-with-docs` / `prototype` / `scout` subagent | Local capabilities used by Ticket types |
 
 Never confuse:
 
 - **Ticket** (Wayfinder decision unit)
-- **Planning Task** (implementation unit under `.pi/planning/tasks/`)
+- **Plan task** (implementation unit under `.pi/plans/<plan>/tasks/`)
 - taskmd's underlying `task` record (storage primitive only)
 
 ## Do / Don't
@@ -331,7 +330,7 @@ Never confuse:
 ### Don't
 
 - invent a tracker when taskmd is missing
-- merge Wayfinder into Planning Files Runtime
+- merge Wayfinder into plan drafting or goal execution
 - implement the destination under Wayfinder
 - resolve many unrelated Tickets in one unfocused session
 - use bare ids in human-facing narration

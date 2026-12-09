@@ -16,7 +16,7 @@ Methodology lives in [SKILL.md](SKILL.md). Do not redefine method here.
 | Wayfinder Workspace | `<session $PWD>/.pi/wayfinder/` |
 | taskmd ticket directory | `"$PWD/.pi/wayfinder/tickets"` |
 
-The ticket directory is **ALWAYS** anchored to the current Pi session working directory (`$PWD`) — the same base directory used by `.pi/planning/`.
+The ticket directory is **ALWAYS** anchored to the current Pi session working directory (`$PWD`) — the same base directory used by `.pi/plans/`.
 
 Always pass the ticket directory explicitly to taskmd using the session `$PWD` path, and pass `--worktree-scope isolated` on `taskmd 0.8.x` (since `0.8.x` defaults to `unified` across sibling git worktrees; omit `--worktree-scope isolated` only if an older `taskmd` version rejects the flag):
 

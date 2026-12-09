@@ -30,7 +30,7 @@
 ### 不解决
 
 - 普通待办列表、日常 issue 管理
-- 已经决策清楚后的**实现进度**（那是 Planning Files Runtime）
+- 已经决策清楚后的**实现计划与进度**（那是 `/plan` 和 pi-goal-x）
 - 自动写生产代码、交付 destination 本身
 - 团队多人认领 / 协作看板（本版刻意去掉）
 
@@ -42,11 +42,12 @@
 |---|---|---|
 | **Personal Wayfinder** | 决策期导航 | `.pi/wayfinder/tickets/` |
 | **taskmd** | 本地后端 + 给人看的 Web UI | 同上（CLI/Web 操作） |
-| **Planning Files Runtime** | 实现期进度与 goal overlay | `.pi/planning/` |
+| **`/plan`（goal-plan）** | 实现计划：设计文档与 Task 卡 | `.pi/plans/<计划>/` |
+| **pi-goal-x** | 目标执行与进度 | `.pi/goals/` |
 
 ```text
 雾里选路  →  Wayfinder（decide）
-路清了    →  /plan-goal-set · /plan-goal-impl 或直接写代码（build）
+路清了    →  /plan <路线摘要> · /goal 或直接写代码（build）
 ```
 
 不要把 Wayfinder Ticket 和 Planning Task 混叫「task」。
@@ -82,7 +83,7 @@ Work   →  在已有 Map 上前进
 ## 前置条件
 
 1. 本机已安装 **taskmd**（`command -v taskmd`）
-2. 在**目标工作目录**启动 Pi（`.pi/wayfinder/tickets/` 固定跟随**当前 Pi 会话工作目录**，与 `.pi/planning/` 同级；不要建到父目录、子目录或 `~/.pi/wayfinder/`，否则 `/wayfinder handoff` 无法衔接）
+2. 在**目标工作目录**启动 Pi（`.pi/wayfinder/tickets/` 固定跟随**当前 Pi 会话工作目录**，与 `.pi/plans/` 同级；不要建到父目录、子目录或 `~/.pi/wayfinder/`）
 
 没有 taskmd 时：skill 会停，并要求你自己装或**明确授权** agent 安装。  
 **不会**偷偷换成别的 issue tracker。
@@ -99,10 +100,9 @@ Work   →  在已有 Map 上前进
 | `/wayfinder work [名字]` | 推进一张 Current Ticket（可点名） |
 | `/wayfinder status` | 只读状态，不改数据 |
 | `/wayfinder ui` | 在独立 Herdr pane 开 taskmd Web UI（给人看，不切走焦点） |
-| `/wayfinder handoff [Map 完整标题]` | 检查所有 Ticket，把决策交给 Planning Files Runtime 起草目标 |
 | `/wayfinder help` | 命令说明 |
 
-数据目录（固定在当前 Pi 会话工作目录下，与 `.pi/planning/` 同级，通常被 `.pi/` gitignore）：
+数据目录（固定在当前 Pi 会话工作目录下，与 `.pi/plans/` 同级，通常被 `.pi/` gitignore）：
 
 ```text
 $PWD/.pi/wayfinder/tickets/
@@ -158,13 +158,7 @@ $PWD/.pi/wayfinder/tickets/
 3. Frontier 上不再有「还得先决策」的 Ticket  
 4. 剩下主要是「怎么实现」  
 
-在当前会话工作目录运行 `/wayfinder handoff`。命令检查整张 Map。`pending`、`in-progress`、`blocked` 都会挡住交接；`completed` 必须写有 Resolution；`cancelled` 按已退出范围处理。`Not Yet Specified` 里还有待决事项时，命令会显示具体内容。
-
-如果当前目录缺少 `.pi/wayfinder/tickets/`（或里面没有 Map），`/wayfinder handoff` 会自动扫描父目录、子目录以及漏掉 `/tickets/` 的 `.pi/wayfinder/`，在报错中指出实际位置，方便你移回当前目录或切换目录后重试。
-
-没有待决事项时，`Not Yet Specified` 可以留空，也可以写 `无待决事项`。检查通过后，Planning Files Runtime 用 Destination、Notes、Decisions So Far、Out of Scope 和每张已完成 Ticket 的 Resolution 进入 `/plan-goal-set` 起草流程。Pi 收到起草消息后会完成 Map。如果启动中断，重新运行 `/wayfinder handoff` 会用最新决策继续同一份草稿。目标就绪后，由你运行 `/plan-goal-impl` 开始实现。
-
-默认选 Active Map；只有一张已完成的 Map 且没有 Active Map 时也可直接交接。有多张历史 Map 时用完整标题，例如 `/wayfinder handoff Wayfinder: 离线导出`。若当前仓库已有另一个 planning goal，可用 `/planning-goal` 查看。
+这时让 agent 结束 Active Map，并总结路线：Destination、Decisions So Far、Out of Scope，以及每张已完成 Ticket 的 Resolution。然后用 `/plan <路线摘要>` 起草实现计划；确认后由 pi-goal-x 建目标并开始实现。小改动也可以直接 `/goal` 或写代码。
 
 ---
 
@@ -232,7 +226,7 @@ $PWD/.pi/wayfinder/tickets/
 | 「帮我实现这个已定方案」 | Planning / 直接实现 |
 | 「这段代码怎么读」 | `/subagent scout <问题>` |
 | 「列一下今天要改的文件」 | 普通清单，不必开 Map |
-| 「顺手把 planning-files-runtime 也融进来」 | 明确 Out of Scope，另开图或以后再说 |
+| 「顺手把 `/plan` 起草也融进来」 | 明确 Out of Scope，另开图或以后再说 |
 
 ---
 
@@ -240,5 +234,5 @@ $PWD/.pi/wayfinder/tickets/
 
 - **个人本地 skill**，放在本 dotfiles 仓库，不为分发  
 - 后端固定为 **taskmd**（显式依赖）  
-- 与 **Planning Files Runtime 隔离**，除非以后单独决定融合  
+- 与 **`/plan` 和 pi-goal-x 隔离**，除非以后单独决定融合  
 - skill/约定文档为英文；本 README 为中文用户指南  

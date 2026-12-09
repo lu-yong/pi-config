@@ -45,8 +45,8 @@
 | 扩展 | 用途与入口 |
 |---|---|
 | `readonly-mode` | 通过 `pi --readonly`、`/readonly` 或 `Ctrl+Alt+R` 启用或切换只读模式；仅可在 agent 空闲时切换。该模式限制文件修改工具和 bash 命令，但不约束所有自定义工具或 MCP，因此不是完整沙箱。 |
-| `planning-files-runtime` | 在项目的 `.pi/planning/` 中维护计划和目标。通过 `/plan-goal-set` 制定目标，`/plan-goal-impl` 开始或恢复执行，`/planning-goal` 查看状态；其他命令和使用细节见[扩展说明](agent/extensions/planning-files-runtime/README.md)。 |
-| `qna` | 在回复结束后提取问题并提供交互式回答界面，也可通过 `/qna` 手动调用。 |
+| `goal-plan` | 通过 `/plan <主题>` 分 4 阶段（现状、设计、Story、Task）起草实现计划，写入 `.pi/plans/<计划>/design.md` 和 `tasks/`。起草期间只允许改计划目录，bash 只读、不联网、不运行项目代码，其他工具只放行无副作用的。确认后交给 `pi-goal-x` 建目标并开始实现；交接失败或 reload 后用 `/plan-start-goal` 补建（不会重复建目标）。`/plan-cancel` 结束起草。依赖 `pi-goal-x`。 |
+| `qna` | 在回复结束后提取问题并提供交互式回答界面，也可通过 `/qna` 手动调用。`pi-goal-x` 的目标运行时不弹出。 |
 | `extmgr` | 通过 `/extmgr` 管理已安装 npm 包的启用状态；修改后在界面中应用并重载。独立扩展不在管理范围内。 |
 | `subagent-goal-bridge` | 有 `pi-subagent-manager` 子 agent 在运行时，向 `pi-goal-x` 发送 `pi-goal:busy`，让目标在主会话只等待子 agent 时不自动续跑；没有安装 `pi-goal-x` 时不起作用。 |
 
