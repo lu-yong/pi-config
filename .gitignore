@@ -37,6 +37,9 @@ agent/extensions/rtk.ts
 agent/pi-web-access/
 
 agent/crashes.json
+
+# pi-goal-x 本机信任的验证命令（每台机器各自确认）
+agent/pi-goal-x-trusted-verify.json
 agent/subagent-manager/*
 !agent/subagent-manager/settings.json
 !agent/subagent-manager/agents/

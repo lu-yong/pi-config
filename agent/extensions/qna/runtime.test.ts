@@ -9,6 +9,7 @@ import { getSystemMessageText } from "@earendil-works/pi-ai/utils/text";
 import { ModelRegistry, ModelRuntime, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import qnaExtension, { runQna } from "./index.ts";
 import { ACTIVE_GOAL_QNA_BLOCK_MESSAGE } from "./goal-policy.ts";
+import { fakeGoalX } from "./test-fixtures.ts";
 import { normalizeQnaSettings, defaultQnaSettings } from "./settings.ts";
 import {
 	EXTRACT_QUESTIONS_TOOL,
@@ -16,9 +17,6 @@ import {
 	SYSTEM_PROMPT,
 	buildExtractionUserPrompt,
 } from "./extraction.ts";
-import { defaultGoalState } from "../planning-files-runtime/state.ts";
-import type { GoalOverlayStatus } from "../planning-files-runtime/types.ts";
-import { getPaths, writeText } from "../planning-files-runtime/utils.ts";
 
 // Construct the installed 1.1.0 runtime with NO built-in providers. Even an offline
 // refresh of built-ins could inspect real provider environment credentials.
@@ -227,6 +225,7 @@ test("extension entry honors autoExtract=false and the configured extraction mod
 			if (name === "qna") registered.qna = def.handler;
 		},
 		getSettings: () => ({ qna: { autoExtract: false, model: { provider: "qna-cheap", id: "cheap", thinking: "high" } } }),
+		getCommands: () => [],
 	};
 	qnaExtension(pi as never);
 
@@ -291,10 +290,6 @@ function makeCwd(): string {
 	return cwd;
 }
 
-function persistGoalStatus(cwd: string, status: GoalOverlayStatus): void {
-	const state = { ...defaultGoalState(), status };
-	writeText(getPaths(cwd).goalState, `${JSON.stringify(state, null, 2)}\n`);
-}
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
@@ -375,7 +370,7 @@ function settledCtx(
 }
 
 /** 注册扩展并捕获处理器；getSettings 的调用次数用来验证判定链里的读盘时机。 */
-function registerQna(getSettings: () => unknown) {
+function registerQna(getSettings: () => unknown, events?: unknown, goalXLoaded = events !== undefined) {
 	const registered: {
 		settled?: (event: unknown, ctx: ExtensionContext) => Promise<void>;
 		qna?: (args: string, ctx: ExtensionContext) => Promise<void>;
@@ -388,6 +383,8 @@ function registerQna(getSettings: () => unknown) {
 			if (name === "qna") registered.qna = def.handler;
 		},
 		getSettings,
+		events,
+		getCommands: () => (goalXLoaded ? [{ name: "goal-settings" }] : []),
 	} as never);
 	return registered;
 }
@@ -490,14 +487,16 @@ test("settled 的纯内存判定先于读盘：mode/model/文本判定未过时�
 
 test("autoExtract=true 时 active goal 抑制自动抽取：静默短路，不弹 loader、不调模型", async (t) => {
 	const f = await fixture(t);
-	const cwd = makeCwd();
-	persistGoalStatus(cwd, "active");
+	const goal = fakeGoalX("goal-session", "running");
 	const settings = { ...autoExtractSettings };
 	const readMock = t.mock.method(settings, "read");
-	const registered = registerQna(settings.read);
+	const registered = registerQna(settings.read, goal.events);
 	f.main.setResponses([() => fauxAssistantMessage("[NONE]")]);
 
-	await registered.settled!(undefined, settledCtx(f, { text: "Which option looks better?", cwd }));
+	await registered.settled!(undefined, settledCtx(f, {
+		text: "Which option looks better?",
+		overrides: { sessionManager: { getBranch: () => assistantBranch("Which option looks better?"), getSessionId: () => "goal-session" } },
+	}));
 
 	assert.equal(readMock.mock.callCount(), 1, "goal 判定发生在读盘（autoExtract）之后");
 	assert.equal(f.loaders.length, 0);
@@ -532,9 +531,25 @@ test("指纹在问答前入集：用户跳过后同一回复再次 settled 连�
 	assert.equal(components.length, 2, "不重复弹问答组件");
 });
 
+test("没加载 pi-goal-x（无 goal-settings 命令）时不发 RPC，运行中的 goal 也不抑制自动抽取", async (t) => {
+	const f = await fixture(t);
+	const goal = fakeGoalX("goal-session", "running");
+	const registered = registerQna(autoExtractSettings.read, goal.events, false);
+	f.main.setResponses([() => fauxAssistantMessage("[NONE]")]);
+
+	await registered.settled!(undefined, settledCtx(f, {
+		text: "Which option looks better?",
+		overrides: { sessionManager: { getBranch: () => assistantBranch("Which option looks better?"), getSessionId: () => "goal-session" } },
+	}));
+
+	assert.equal(goal.requests.length, 0, "不向事件总线发任何 goal RPC");
+	assert.equal(f.main.state.callCount, 1, "照常抽取");
+});
+
 test("/qna 守卫：goal 拒绝最先执行，非 tui / 无模型 / 无 AI 回复各自提示后返回", async (t) => {
 	const f = await fixture(t);
-	const registered = registerQna(() => ({}));
+	const goal = fakeGoalX("goal-session", "running");
+	const registered = registerQna(() => ({}), goal.events);
 	f.main.setResponses([() => fauxAssistantMessage("[NONE]")]);
 	const base = {
 		...f.ctx,
@@ -544,9 +559,8 @@ test("/qna 守卫：goal 拒绝最先执行，非 tui / 无模型 / 无 AI 回�
 	} as unknown as ExtensionContext;
 
 	// active goal 的拒绝排在最前（先于模式检查）
-	const goalCwd = makeCwd();
-	persistGoalStatus(goalCwd, "active");
-	await registered.qna!("", { ...base, mode: "print", cwd: goalCwd } as unknown as ExtensionContext);
+	const goalSession = { getBranch: () => assistantBranch("Which guard fires first?"), getSessionId: () => "goal-session" };
+	await registered.qna!("", { ...base, mode: "print", sessionManager: goalSession } as unknown as ExtensionContext);
 	assert.deepEqual(f.notices, [{ message: ACTIVE_GOAL_QNA_BLOCK_MESSAGE, level: "warning" }]);
 
 	await registered.qna!("", { ...base, mode: "print" } as unknown as ExtensionContext);

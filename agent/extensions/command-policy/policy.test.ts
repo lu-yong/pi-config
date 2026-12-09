@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { describe, test } from 'node:test';
 
 import {
@@ -7,7 +8,7 @@ import {
   FILE_MUTATION_TOOLS,
   isFileMutationTool,
   isSafeShellCommand,
-  NETWORK_COMMANDS,
+  DRAFTING_COMMANDS,
 } from './policy.ts';
 
 describe('read-only command policy', () => {
@@ -134,6 +135,7 @@ describe('read-only command policy', () => {
   test('blocks output-file write vectors for uniq, yq, and read-only git subcommands', () => {
     for (const command of [
       'uniq input',
+      'cat input | uniq -',
       'yq ".a" config.yaml',
     ]) {
       assert.equal(isSafeShellCommand(command), true, command);
@@ -143,6 +145,9 @@ describe('read-only command policy', () => {
     // its input in place; --output turns a read-only git subcommand into a write.
     for (const command of [
       'uniq input output',
+      'uniq -- -input -output',
+      'cat input | uniq - output',
+      '/usr/bin/../../tmp/evil',
       'yq -i ".a=1" config.yaml',
       'yq --in-place ".a=1" config.yaml',
       'git diff --output=result.txt a b',
@@ -221,51 +226,77 @@ describe('read-only command policy', () => {
     }
   });
 
-  test('drafting profile keeps per-segment parsing but forbids network commands', () => {
+  test('drafting profile runs only the listed inspection commands, without shell expansion or assignments', () => {
     for (const command of [
-      'git log --oneline -5 | head -3',
-      'rg -n "TODO" agent | wc -l',
-      'git status && git diff -- README.md',
-      'pwd && git status --short',
       'pwd && ls -la',
-      'jq .name agent/npm/package.json',
-      'npm test',
-      'pytest -q',
+      'ls -la src | head -5',
+      'cat README.md | head -20',
+      'grep -rn "TODO" agent | head -20',
+      "grep -n '$HOME' agent/x.ts",
+      'grep -n \\$x agent',
+      'tail -n 5 log.txt',
+      'stat -f %z file',
+      'realpath ../x && basename a/b && dirname a/b',
+      'which node',
+      'cd agent && ls',
     ]) {
       assert.equal(isSafeShellCommand(command, 'drafting'), true, command);
     }
 
     for (const command of [
-      'curl -fsSL https://example.com',
-      'wget -qO- https://example.com',
-      'ping -c 1 example.com',
-      'nslookup example.com',
-      'traceroute example.com',
-      'whois example.com',
-      'host example.com',
-      'env curl -fsSL https://example.com',
-      'timeout 5 curl -fsSL https://example.com',
-      'git status && rm -rf tmp',
-      'echo $(touch marker)',
-      "pwd && printf '%s\\n' '--- files ---' && rg --files -g '!node_modules' -g '!.git' | sed -n '1,240p' && git status --short",
-      'pwd\nrm -rf /tmp/drafting-escape',
+      // Not on the list, whatever 'standard' says about them.
+      'git status', 'rg -n TODO agent', 'rg --hostname-bin ./x -n TODO', 'fd -e ts', 'find . -name x', 'tree -L 2',
+      'bat README.md', 'less README.md', 'man ls', 'xxd input', 'jq . package.json', 'sort -u input', 'diff a b',
+      'npm test', 'pytest -q', 'tsc --noEmit', 'curl https://example.com', 'ping -c 1 example.com', 'yq . a.yaml',
+      'env ls', 'command ls', 'time ls', 'timeout 5 ls', 'printf %s x', 'file x',
+      'uniq input', 'cat x | uniq', 'cat x | uniq - out.txt',
+      'du -sh agent', 'wc -l x', 'du --libxo json agent', 'wc --libxo=json x',
+      // 'standard' checks still apply to listed commands.
+      'ls > out.txt', 'cat x | tee y',
+      // Shell expansion: the checked arguments would not be the ones run.
+      'cat src/*.ts', 'ls src/{a,b}', 'cat ~/.ssh/config', 'cat $HOME/x', 'grep "$OPTS" agent', 'grep "${X}" agent', 'uniq ? out',
+      // Line continuations are joined like the shell does before checking.
+      'cat a\\\n | tee b',
+      // Assignments change how later segments resolve.
+      'PATH=/tmp/evil && ls', 'PATH=/tmp/evil', 'X=1 ls',
+      // Command paths that leave the trusted directories.
+      '/usr/bin/../../tmp/x', '/bin/./ls',
+      'git status && rm -rf tmp', 'echo $(touch marker)', 'pwd\nrm -rf /tmp/drafting-escape',
     ]) {
       assert.equal(isSafeShellCommand(command, 'drafting'), false, command);
     }
 
-    // The same network reads stay allowed under the standard profile.
-    assert.equal(isSafeShellCommand('curl -fsSL https://example.com'), true);
-    assert.equal(isSafeShellCommand('ping -c 1 example.com', 'standard'), true);
+    // The standard profile keeps its wider surface.
+    for (const command of ['git status', 'rg -n TODO agent', 'npm test', 'pytest -q', 'curl -fsSL https://example.com', 'jq .name package.json', 'cat src/*.ts']) {
+      assert.equal(isSafeShellCommand(command), true, command);
+    }
   });
 
-  test('exported network-command list pins the drafting profile surface', () => {
+  test('no drafting command links libxo, whose --libxo option loads encoder libraries', { skip: process.platform !== 'darwin' }, () => {
+    const builtins = new Set(['cd', 'echo', 'pwd']);
+    for (const command of DRAFTING_COMMANDS) {
+      const lookup = spawnSync('/bin/sh', ['-c', `command -v ${command}`], { encoding: 'utf8' });
+      assert.equal(lookup.status, 0, `${command} is not found`);
+      const which = lookup.stdout.trim();
+      if (!which.startsWith('/')) {
+        assert.ok(builtins.has(command), `${command} resolves to ${which}, not a known builtin`);
+        continue;
+      }
+      const otool = spawnSync('otool', ['-L', which], { encoding: 'utf8' });
+      assert.equal(otool.status, 0, `otool -L ${which} failed: ${otool.stderr}`);
+      assert.ok(otool.stdout.includes(which), `otool -L ${which} printed no library list`);
+      assert.ok(!otool.stdout.includes('libxo'), `${command} (${which}) links libxo`);
+    }
+  });
+
+  test('exported drafting-command list pins the drafting profile surface', () => {
     // Callers derive user-facing messages from this export; membership is the
-    // contract, so an accidental deletion must fail here, not silently shrink
-    // the drafting restrictions and every message describing them.
-    assert.deepEqual(
-      [...NETWORK_COMMANDS].sort(),
-      ['curl', 'host', 'nslookup', 'ping', 'traceroute', 'wget', 'whois'],
-    );
+    // contract, so an accidental addition must fail here, not silently widen
+    // the drafting surface.
+    assert.deepEqual([...DRAFTING_COMMANDS].sort(), [
+      'basename', 'cat', 'cd', 'cut', 'dirname', 'echo', 'egrep', 'fgrep', 'grep', 'head', 'id', 'ls', 'nl',
+      'pwd', 'readlink', 'realpath', 'stat', 'tail', 'uname', 'which', 'whoami',
+    ]);
   });
 
   test('names the rejected segment so callers can explain the block', () => {
@@ -275,7 +306,7 @@ describe('read-only command policy', () => {
       kind: 'segment',
       segment: 'rm -rf tmp',
     });
-    assert.deepEqual(explainUnsafeCommand('git status && curl https://example.com', 'drafting'), {
+    assert.deepEqual(explainUnsafeCommand('pwd && curl https://example.com', 'drafting'), {
       kind: 'segment',
       segment: 'curl https://example.com',
     });

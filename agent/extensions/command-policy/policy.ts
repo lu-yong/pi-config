@@ -4,11 +4,14 @@
  * files (and which file, when the input says), and whether a bash command is
  * read-only.
  *
- * Shared by readonly-mode enforcement and the planning-files-runtime goal
- * drafting guard. Profiles are subtractive: 'standard' is the full read-only
- * surface; 'drafting' additionally forbids network commands. Anything the
- * parser cannot classify is unsafe (fail-closed), and every segment of a
- * pipeline or compound command is checked independently.
+ * Shared by readonly-mode enforcement and the goal-plan drafting guard.
+ * Profiles are subtractive: 'standard' is the full read-only surface;
+ * 'drafting' accepts only the commands in DRAFTING_COMMANDS (each still
+ * passing the 'standard' checks), with no shell expansion (unquoted globs,
+ * braces and ~; $ outside single quotes: the checked arguments must be the
+ * ones that run) and no variable assignments. Anything the parser cannot
+ * classify is unsafe (fail-closed), and every segment of a pipeline or
+ * compound command is checked independently.
  */
 
 export type CommandProfile = 'standard' | 'drafting';
@@ -23,18 +26,44 @@ export type UnsafeCommandReason =
   | { kind: 'segment'; segment: string };
 
 /**
- * Commands the 'drafting' profile additionally forbids. Exported so callers
- * that describe the policy to the model (rejection messages, prompts) can
- * derive the list instead of hand-copying it.
+ * The only commands the 'drafting' profile runs: simple inspection commands
+ * whose options can neither start another program nor write a file, nor
+ * change how later segments resolve (no printf -v, env, command, time,
+ * timeout). Everything else, including commands the 'standard' profile
+ * accepts, is rejected: a deny list of dangerous options kept missing some
+ * (rg --pre and --hostname-bin, fd -x, xxd's output argument, git helpers),
+ * so 'drafting' names what it allows instead. Each command still passes the
+ * 'standard' checks too. Left out on purpose: uniq (its second operand is an
+ * output file), jq (it reads files named in its options and the
+ * environment), du and wc (they link libxo, whose --libxo option loads
+ * encoder libraries). None of the listed binaries links libxo (checked with
+ * otool -L on macOS). grep
+ * decompresses in-process (linked zlib, bzip2, lzma). Searching and listing
+ * are better done with the read, grep, find and ls tools.
+ * Exported so callers that describe the policy can derive the list.
  */
-export const NETWORK_COMMANDS: ReadonlySet<string> = Object.freeze(new Set([
-  'curl',
-  'host',
-  'nslookup',
-  'ping',
-  'traceroute',
-  'wget',
-  'whois',
+export const DRAFTING_COMMANDS: ReadonlySet<string> = Object.freeze(new Set([
+  'basename',
+  'cat',
+  'cd',
+  'cut',
+  'dirname',
+  'echo',
+  'egrep',
+  'fgrep',
+  'grep',
+  'head',
+  'id',
+  'ls',
+  'nl',
+  'pwd',
+  'readlink',
+  'realpath',
+  'stat',
+  'tail',
+  'uname',
+  'which',
+  'whoami',
 ]));
 
 /**
@@ -234,18 +263,24 @@ export function explainUnsafeCommand(
   command: string,
   profile: CommandProfile = 'standard',
 ): UnsafeCommandReason | undefined {
-  const commands = parseCompoundCommand(command);
+  const expansions: boolean[] = [];
+  const commands = parseCompoundCommand(command, expansions);
   if (commands === undefined) return { kind: 'unparsable' };
-  const rejected = commands.find((argv) => !isSafeArgv(argv, profile));
+  // Under 'drafting' the arguments checked must be the arguments run: no unquoted shell expansion.
+  const rejected = commands.find((argv, index) => (profile === 'drafting' && expansions[index]) || !isSafeArgv(argv, profile));
   if (!rejected) return undefined;
   return { kind: 'segment', segment: rejected.join(' ') };
 }
 
-function parseCompoundCommand(command: string): string[][] | undefined {
+/** Unquoted characters the shell may expand into a different argument list or path: globs, braces, tilde, variables. `$` also counts inside double quotes. */
+const SHELL_EXPANSION = /[*?[\]{}~$]/;
+
+function parseCompoundCommand(command: string, expansions?: boolean[]): string[][] | undefined {
   if (!command.trim()) return undefined;
 
   const commands: string[][] = [];
   let argv: string[] = [];
+  let expands = false;
   let token = '';
   let tokenStarted = false;
   let tokenIsBare = true;
@@ -262,7 +297,9 @@ function parseCompoundCommand(command: string): string[][] | undefined {
     pushToken();
     if (argv.length === 0) return false;
     commands.push(argv);
+    expansions?.push(expands);
     argv = [];
+    expands = false;
     return true;
   };
 
@@ -282,12 +319,16 @@ function parseCompoundCommand(command: string): string[][] | undefined {
         quote = undefined;
       } else if (char === '`' || (char === '$' && next === '(')) {
         return undefined;
+      } else if (char === '\\' && next === '\n') {
+        // Line continuation: the shell removes both characters.
+        index += 1;
       } else if (char === '\\') {
         if (next === undefined) return undefined;
         token += next;
         tokenStarted = true;
         index += 1;
       } else {
+        if (char === '$') expands = true;
         token += char;
         tokenStarted = true;
       }
@@ -298,6 +339,11 @@ function parseCompoundCommand(command: string): string[][] | undefined {
       tokenIsBare = false;
       quote = char === "'" ? 'single' : 'double';
       tokenStarted = true;
+      continue;
+    }
+    if (char === '\\' && next === '\n') {
+      // Line continuation: the shell removes both characters and joins the two sides.
+      index += 1;
       continue;
     }
     if (char === '\\') {
@@ -341,6 +387,7 @@ function parseCompoundCommand(command: string): string[][] | undefined {
       continue;
     }
 
+    if (SHELL_EXPANSION.test(char)) expands = true;
     token += char;
     tokenStarted = true;
   }
@@ -356,13 +403,15 @@ function isSafeArgv(originalArgv: string[], profile: CommandProfile): boolean {
     leadingAssignments += 1;
     argv = argv.slice(1);
   }
+  // A pure assignment (PATH=...) changes how later segments resolve their commands.
+  if (profile === 'drafting' && leadingAssignments > 0) return false;
   if (argv.length === 0) return true;
   if (!isTrustedCommandPath(argv[0])) return false;
 
   const command = basename(argv[0]);
   const args = argv.slice(1);
   if (leadingAssignments > 0 && command !== 'env') return false;
-  if (profile === 'drafting' && NETWORK_COMMANDS.has(command)) return false;
+  if (profile === 'drafting' && !DRAFTING_COMMANDS.has(command)) return false;
 
   if (command === 'cd') return args.every((arg) => !arg.startsWith('-') || /^-[LP]$/.test(arg));
   if (command === 'env') return isSafeEnv(args, leadingAssignments > 0, profile);
@@ -602,12 +651,17 @@ function writesToOutputFile(args: string[]): boolean {
   return hasOption(args, '--output', true) || args.some((arg) => /^-o/.test(arg));
 }
 
+/** Arguments that are not options: a bare `-` (stdin) and everything after `--` count as positional. */
 function positionalArgs(args: string[]): string[] {
-  return args.filter((arg) => !arg.startsWith('-'));
+  const end = args.indexOf('--');
+  const options = end < 0 ? args : args.slice(0, end);
+  const rest = end < 0 ? [] : args.slice(end + 1);
+  return [...options.filter((arg) => arg === '-' || !arg.startsWith('-')), ...rest];
 }
 
 function isTrustedCommandPath(command: string): boolean {
   if (!command.includes('/')) return true;
+  if (command.split('/').some((part) => part === '..' || part === '.')) return false;
   return ['/bin/', '/usr/bin/', '/usr/sbin/', '/sbin/'].some((prefix) => command.startsWith(prefix));
 }
 

@@ -11,6 +11,7 @@ import type { Model, ThinkingLevel, UserMessage } from "@earendil-works/pi-ai";
 import { BorderedLoader } from "@earendil-works/pi-coding-agent";
 
 import { askExtractedQuestions } from "../question-taking/interaction.ts";
+import { isGoalXLoaded } from "../goal-x-rpc/rpc.ts";
 import { isQnaSuppressedByActiveGoal, rejectManualQnaForActiveGoal } from "./goal-policy.ts";
 import {
 	EXTRACT_QUESTIONS_TOOL,
@@ -43,6 +44,13 @@ function loadSettings(pi: ExtensionAPI): QnaSettings {
 }
 
 export default function (pi: ExtensionAPI) {
+	// Ask pi-goal-x only when it is loaded (its /goal-settings command always is), so
+	// sessions without it do not wait for an RPC timeout before every Q&A.
+	const goalHost = (ctx: ExtensionContext) => ({
+		events: isGoalXLoaded(pi.getCommands()) ? pi.events : undefined,
+		sessionId: () => ctx.sessionManager.getSessionId(),
+	});
+
 	pi.on("agent_settled", async (_event, ctx) => {
 		if (ctx.mode !== "tui" || !ctx.model) return;
 		// 纯内存的判定放最前面：绝大多数回复根本不带尾部问号，不该为它们读两次盘。
@@ -50,7 +58,7 @@ export default function (pi: ExtensionAPI) {
 		if (!lastText || !shouldAutoExtract(lastText, processedMessageIds)) return;
 		const settings = loadSettings(pi);
 		if (!settings.autoExtract) return;
-		if (isQnaSuppressedByActiveGoal(ctx.cwd)) return;
+		if (await isQnaSuppressedByActiveGoal(goalHost(ctx))) return;
 
 		await runQna(ctx, lastText, settings);
 	});
@@ -58,7 +66,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("qna", {
 		description: "从最后一条 AI 回复中提取问题，箭头选择回答",
 		handler: async (_args, ctx) => {
-			if (rejectManualQnaForActiveGoal(ctx.cwd, (message, level) => ctx.ui.notify(message, level))) return;
+			if (await rejectManualQnaForActiveGoal(goalHost(ctx), (message, level) => ctx.ui.notify(message, level))) return;
 			if (ctx.mode !== "tui") {
 				ctx.ui.notify("qna 需要交互模式", "error");
 				return;
