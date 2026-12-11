@@ -31,12 +31,11 @@
 | 插件 | 用途 | 安装命令 |
 |---|---|---|
 | `pi-web-access` | 网络搜索与网页内容抓取 | `pi install npm:pi-web-access` |
-| `pi-files-widget-overlay` | 文件浏览、查看和 Git diff 浮动界面 | `pi install npm:pi-files-widget-overlay` |
 | `pi-footer` | 可配置的多行状态栏 | `pi install git:github.com/lu-yong/pi-footer` |
 | `pi-subagent-manager` | 管理可恢复的子 agent 线程 | `pi install npm:pi-subagent-manager` |
 | `pi-goal-x` | 多目标管理、自动续跑与完成审计（`/goal`、`/goal-direct`） | `pi install npm:pi-goal-x` |
-| `pi-hashline-edit-pro` | 使用行锚点读取和编辑文件 | `pi install npm:pi-hashline-edit-pro` |
 | `pi-blackhole` | 上下文压缩与跨压缩的工作记忆 | `pi install npm:pi-blackhole` |
+| `@davecodes/pi-skill-tags` | 输入 `$` 内联引用技能并自动补全 | `pi install npm:@davecodes/pi-skill-tags` |
 | `@firstpick/pi-themes-bundle` | 浅色和深色主题 | `pi install npm:@firstpick/pi-themes-bundle` |
 | `@juicesharp/rpiv-ask-user-question` | 交互式结构化提问 | `pi install npm:@juicesharp/rpiv-ask-user-question` |
 
