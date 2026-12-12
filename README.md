@@ -11,7 +11,6 @@
 | `agent/prompts/` | `/goal-review`、`/wayfinder` 命令模板 |
 | `agent/subagent-manager/agents/` | 自定义 `code-reviewer` 子 agent 定义 |
 | `agent/keybindings.json` | 键位覆盖 |
-| `agent/extensions/pi-footer.json` | pi-footer 显示配置 |
 | `agent/pi-goal-x-settings.json` | pi-goal-x 全局设置（完成审计模型） |
 | `web-search.json` | 网络搜索配置 |
 | `docs/adr/` | 仓库的架构决策记录 |
@@ -22,7 +21,7 @@
 
 仓库不包含完整的 Pi 安装：本机包列表、模型设置和认证信息均未入库。迁移时需自行安装 Pi、所需插件和外部技能，并配置模型及凭据；仅克隆仓库不能还原完整环境。
 
-配置文件是具体设置的依据。修改键位后可运行 `/reload`，并使用 `/hotkeys` 查看快捷键；pi-footer 可通过 `/footer` 配置。网络搜索配置中的凭据引用需要对应环境变量，迁移时也应根据实际网络环境检查配置。
+配置文件是具体设置的依据。修改键位后可运行 `/reload`，并使用 `/hotkeys` 查看快捷键；pi-powerline-footer 的配置写在 `agent/settings.json` 的 `powerline` 块里，通过 `/powerline` 切换预设和位置。网络搜索配置中的凭据引用需要对应环境变量，迁移时也应根据实际网络环境检查配置。
 
 ## 安装插件
 
@@ -31,7 +30,7 @@
 | 插件 | 用途 | 安装命令 |
 |---|---|---|
 | `pi-web-access` | 网络搜索与网页内容抓取 | `pi install npm:pi-web-access` |
-| `pi-footer` | 可配置的多行状态栏 | `pi install git:github.com/lu-yong/pi-footer` |
+| `pi-powerline-footer` | Powerline 风格状态栏，含编辑器 stash、bash 模式与提示队列 | `pi install npm:pi-powerline-footer` |
 | `pi-subagent-manager` | 管理可恢复的子 agent 线程 | `pi install npm:pi-subagent-manager` |
 | `pi-goal-x` | 多目标管理、自动续跑与完成审计（`/goal`、`/goal-direct`） | `pi install npm:pi-goal-x` |
 | `pi-blackhole` | 上下文压缩与跨压缩的工作记忆 | `pi install npm:pi-blackhole` |
