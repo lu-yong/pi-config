@@ -1,0 +1,50 @@
+--- a/agent/npm/node_modules/pi-subagent-manager/dist/index.js
++++ b/agent/npm/node_modules/pi-subagent-manager/dist/index.js
+@@ -46,6 +46,14 @@
+         includeProject: false,
+     });
+     let manager;
++    let lastAsyncCount;
++    const publishActivity = () => {
++        const outstandingAsync = manager?.outstandingAsync() ?? 0;
++        if (outstandingAsync === lastAsyncCount)
++            return;
++        lastAsyncCount = outstandingAsync;
++        pi.events.emit("pi-subagent:activity", { outstandingAsync });
++    };
+     let costLedger = new CostLedger();
+     const costFooter = new CostFooterController(pi, () => costLedger.totalUsd, () => limits.nerdFontIcons, () => limits.costDisplay, () => limits.costValue, () => limits.costIcon);
+     const refreshCostFooter = (ctx) => costFooter.refresh(ctx);
+@@ -647,6 +655,8 @@
+             onEvent: (event) => {
+                 if (token !== generation)
+                     return;
++                if (event.kind === "change")
++                    publishActivity();
+                 if (event.kind === "update" ||
+                     (event.thread.state !== "starting" && event.thread.state !== "running"))
+                     housekeeping.settle(event.thread.path);
+@@ -663,6 +673,7 @@
+             },
+         });
+         manager = instance;
++        lastAsyncCount = undefined;
+         if (installEditor)
+             installNavigationEditor(ctx, seedHistory);
+         try {
+@@ -676,6 +687,7 @@
+             if (limits.subagentMode !== "off")
+                 ctx.ui.notify(`Could not restore subagent registry: ${String(error)}`, "error");
+         }
++        publishActivity();
+         for (const saved of instance.saved())
+             rollupCost({ ...saved.view, updatedAt: Date.now() });
+         restoreRootMailbox(ctx);
+@@ -734,6 +746,7 @@
+         if (context?.hasUI)
+             context.ui.setWidget("pi-subagent", undefined);
+         manager = undefined;
++        publishActivity();
+         context = undefined;
+     });
+     const agentSubcommands = ["tree", "settings", "types", "import", "reload", "reap"];

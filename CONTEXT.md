@@ -19,5 +19,5 @@ _避免_：命令白名单、bash 校验器、工具黑名单
 **Goal RPC client（goal RPC 客户端）**：本仓库访问 pi-goal-x 的唯一通道（`agent/extensions/goal-x-rpc/rpc.ts`），走 pi-goal-x 公开的事件总线 host RPC（protocol v1）。goal-plan 用它在确认后执行 `goal-direct` 建目标，qna 用它判断本会话的 focused goal 是否在运行。没有应答按「未知」处理，不当作「没有变化」。
 _避免_：直接读 `.pi/goals/` 文件、import pi-goal-x 内部模块
 
-**Busy hold（忙碌保持）**：`subagent-goal-bridge` 向 pi-goal-x 发出的 `pi-goal:busy` 计数——pi-subagent-manager 中处于 starting/running 的线程数，来自会话分支里该管理器的 registry 条目。计数大于零时 pi-goal-x 不排续跑，主会话等待子 agent 完成后由管理器唤醒。
+**Busy hold（忙碌保持）**：只要当前会话还有正在启动或运行的异步子 agent，目标就暂缓自动续跑，主 agent 可以结束当前轮次。前台同步等待的线程不计入。
 _避免_：subagent 轮询、续跑抑制开关
