@@ -1,6 +1,6 @@
-# Pi Agent Context
+# Pi Agent Glossary
 
-本上下文记录 pi agent 配置仓库的领域术语（goal-plan、subagent-goal-bridge 及共享扩展模块）。目标的执行、续跑和完成审计由第三方扩展 pi-goal-x 负责，不在本仓库。
+本仓库（pi agent 配置：goal-plan、subagent-goal-bridge 及共享扩展模块）的领域术语。目标的执行、续跑和完成审计由第三方扩展 pi-goal-x 负责，不在本仓库。
 
 ## Language
 
