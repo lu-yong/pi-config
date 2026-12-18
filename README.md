@@ -50,6 +50,8 @@
 
 `pi-subagent-manager@1.17.0` 尚未发布活动事件（[上游 #116](https://github.com/championswimmer/pi-subagent-manager/issues/116)）。安装或重装该版本后，在 `~/.pi` 执行 `git apply agent/extensions/subagent-goal-bridge/pi-subagent-manager-1.17.0.patch`，再 `/reload`。升级后先核对事件是否已支持。缺少事件时 bridge 不会抑制自动续跑。
 
+`pi-powerline-footer@0.22.0` 也带一个本地补丁：它包住前一个扩展安装的编辑器组件，却不把按键透传给内层，导致 `pi-subagent-manager` 的「空输入框按 ← 打开 subagent browser、按 → 折叠」失效（`/agents tree` 不受影响）。补丁让 Powerline 编辑器把**自己没有处理**的按键转给内层编辑器；外层已处理（移动光标、改文本、弹出补全）的按键不会重复处理，粘贴不透传。全新安装或重装后，在 `~/.pi` 执行 `git apply agent/extensions/subagent-goal-bridge/pi-powerline-footer-0.22.0.patch`，再 `/reload`。升级 Powerline 后先核对上游是否已修复（它声明支持包住前一个编辑器，但 0.22.0 为止没有透传输入）；若已修复，删除这个补丁即可。
+
 ## 技能与子 agent
 
 - [Wayfinder 使用指南](agent/skills/wayfinder/README.md)介绍如何使用 `/wayfinder` 规划多会话工作。它依赖外部命令 [taskmd](https://github.com/driangle/taskmd)，需自行安装。

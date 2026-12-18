@@ -1,0 +1,117 @@
+--- a/agent/npm/node_modules/pi-powerline-footer/editor-composition.ts
++++ b/agent/npm/node_modules/pi-powerline-footer/editor-composition.ts
+@@ -30,3 +30,95 @@
+   setAutocompleteProvider.call(previousEditor, provider);
+   return getEditorAutocompleteProvider(previousEditor) ?? provider;
+ }
++
++/** The part of an editor's state that one key press can change and that shows in the frame. */
++interface EditorKeyState {
++  text: string;
++  cursorLine: unknown;
++  cursorCol: unknown;
++  autocomplete: boolean;
++}
++
++function readEditorKeyState(editor: object): EditorKeyState | undefined {
++  const getText = Reflect.get(editor, "getText");
++  const state = Reflect.get(editor, "state");
++  if (typeof getText !== "function" || !state || typeof state !== "object") return undefined;
++  const text = getText.call(editor);
++  if (typeof text !== "string") return undefined;
++  return {
++    text,
++    cursorLine: Reflect.get(state, "cursorLine"),
++    cursorCol: Reflect.get(state, "cursorCol"),
++    autocomplete: Reflect.get(editor, "autocompleteState") != null,
++  };
++}
++
++function sameEditorKeyState(a: EditorKeyState, b: EditorKeyState): boolean {
++  return a.text === b.text && a.cursorLine === b.cursorLine && a.cursorCol === b.cursorCol && a.autocomplete === b.autocomplete;
++}
++
++/**
++ * Let the editor that another extension installed before this one react to a key
++ * the Powerline editor did not act on.
++ *
++ * Pi delivers keyboard input only to the one focused component, the outermost
++ * custom editor. An extension that registered its own editor earlier therefore
++ * never sees a key once a later extension wraps it. pi-subagent-manager is one:
++ * its editor opens the agent browser on a Left key at an empty prompt, and that
++ * key stopped working once Powerline wrapped it.
++ *
++ * Nothing is forwarded when the Powerline editor acted on the key, which is the
++ * case whenever its text, caret or autocomplete state changed, so no key is
++ * handled twice. Paste is not forwarded: bracketed paste arrives in chunks and
++ * only the outer editor knows when it is complete.
++ *
++ * The inner editor is never focused by Pi and is not in the frame, so it is told
++ * it owns the focus while the key runs, because an editor may require focus
++ * before it reacts to a key. An editor can also defer its reaction to a microtask
++ * and check the focus again there, so the focus is withdrawn right after that.
++ * The outer editor owns the text. The two editors start with the same text, so
++ * the inner one only ever edits its copy if a key is forwarded, and its copy is
++ * then brought back in step with the outer one.
++ */
++export function forwardUnhandledEditorInput(previousEditor: unknown, outerEditor: object, data: string): void {
++  if (!previousEditor || typeof previousEditor !== "object" || previousEditor === outerEditor) return;
++
++  const handleInput = Reflect.get(previousEditor, "handleInput");
++  if (typeof handleInput !== "function") return;
++  if (data.includes("\x1b[200~") || Reflect.get(outerEditor, "isInPaste") === true) return;
++
++  const outerBefore = readEditorKeyState(outerEditor);
++  // Without a readable state nothing can tell whether the key was acted on.
++  if (!outerBefore) return;
++  const innerBefore = readEditorKeyState(previousEditor);
++  if (!innerBefore) return;
++
++  const hadFocus = Reflect.has(previousEditor, "focused");
++  const wasFocused = Reflect.get(previousEditor, "focused");
++  Reflect.set(previousEditor, "focused", true);
++  try {
++    handleInput.call(previousEditor, data);
++  } finally {
++    queueMicrotask(() => {
++      if (hadFocus) Reflect.set(previousEditor, "focused", wasFocused);
++      else Reflect.deleteProperty(previousEditor, "focused");
++    });
++  }
++
++  // The key was exclusive to the outer editor when it moved its caret or changed its text.
++  const outerAfter = readEditorKeyState(outerEditor);
++  if (!outerAfter || !sameEditorKeyState(outerBefore, outerAfter)) return;
++  // The inner editor did nothing, so the key is simply dropped.
++  const innerAfter = readEditorKeyState(previousEditor);
++  if (!innerAfter || sameEditorKeyState(innerBefore, innerAfter)) return;
++
++  // The inner editor edited its own copy of the text. Nothing displays it and
++  // the outer editor owns the text, so bring the copy back in step instead of
++  // leaving the two out of step, which a later key could act on. This is deferred
++  // past any reaction the inner editor queued, because that may still read its state.
++  queueMicrotask(() => {
++    const setText = Reflect.get(previousEditor, "setText");
++    const text = Reflect.get(outerEditor, "getText");
++    if (typeof setText === "function" && typeof text === "function") setText.call(previousEditor, text.call(outerEditor));
++  });
++}
+--- a/agent/npm/node_modules/pi-powerline-footer/index.ts
++++ b/agent/npm/node_modules/pi-powerline-footer/index.ts
+@@ -34,7 +34,7 @@
+ import { ansi, getFgAnsiCode } from "./colors.ts";
+ import { WelcomeComponent, WelcomeHeader, discoverLoadedCounts, getRecentSessions } from "./welcome.ts";
+ import { createRenderScheduler } from "./render-scheduler.ts";
+-import { getEditorAutocompleteProvider, passAutocompleteProviderThroughPreviousEditor } from "./editor-composition.ts";
++import { forwardUnhandledEditorInput, getEditorAutocompleteProvider, passAutocompleteProviderThroughPreviousEditor } from "./editor-composition.ts";
+ import { EditorPerfProfiler, readEditorPerfOptions } from "./editor-performance.ts";
+ import { CoreContextUsageCache, estimateInitialContextTokens, estimateUnknownContextUsage, resolveDisplayContextUsage, type CoreContextUsage } from "./context-usage.ts";
+ import { isStaleExtensionContextError, shouldShowStartupWelcome } from "./lifecycle.ts";
+@@ -3460,6 +3460,7 @@
+           attachAutocompleteProvider();
+         }
+         originalHandleInput(data);
++        forwardUnhandledEditorInput(previousEditor, editor, data);
+       };
+       editor.handleInput = editorPerf.options.enabled
+         ? (data: string) => {
