@@ -21,7 +21,7 @@
 
 仓库不包含完整的 Pi 安装：本机包列表、模型设置和认证信息均未入库。迁移时需自行安装 Pi、所需插件和外部技能，并配置模型及凭据；仅克隆仓库不能还原完整环境。
 
-配置文件是具体设置的依据。修改键位后可运行 `/reload`，并使用 `/hotkeys` 查看快捷键；pi-powerline-footer 的配置写在 `agent/settings.json` 的 `powerline` 块里，通过 `/powerline` 切换预设和位置。网络搜索配置中的凭据引用需要对应环境变量，迁移时也应根据实际网络环境检查配置。
+配置文件是具体设置的依据。修改键位后可运行 `/reload`，并使用 `/hotkeys` 查看快捷键。网络搜索配置中的凭据引用需要对应环境变量，迁移时也应根据实际网络环境检查配置。
 
 ## 安装插件
 
@@ -30,7 +30,6 @@
 | 插件 | 用途 | 安装命令 |
 |---|---|---|
 | `pi-web-access` | 网络搜索与网页内容抓取 | `pi install npm:pi-web-access` |
-| `pi-powerline-footer` | Powerline 风格状态栏，含编辑器 stash、bash 模式与提示队列 | `pi install npm:pi-powerline-footer` |
 | `pi-subagent-manager` | 管理可恢复的子 agent 线程 | `pi install npm:pi-subagent-manager` |
 | `pi-goal-x` | 多目标管理、自动续跑与完成审计（`/goal`、`/goal-direct`） | `pi install npm:pi-goal-x` |
 | `pi-blackhole` | 上下文压缩与跨压缩的工作记忆 | `pi install npm:pi-blackhole` |
@@ -47,10 +46,9 @@
 | `qna` | 在回复结束后提取问题并提供交互式回答界面，也可通过 `/qna` 手动调用。`pi-goal-x` 的目标运行时不弹出。 |
 | `extmgr` | 通过 `/extmgr` 管理已安装 npm 包的启用状态；修改后在界面中应用并重载。独立扩展不在管理范围内。 |
 | `subagent-goal-bridge` | 把 `pi-subagent:activity` 的异步线程数转发给 `pi-goal:busy`，等待后台子 agent 时暂缓目标自动续跑。需要下方的 manager 补丁。 |
+| `minimal-footer` | 极简高性能两行状态栏（cwd、git 分支/diff、token、缓存命中率、时长、模型、思考级别、16 格上下文进度条及扩展状态行）；零外部依赖且不接管自定义编辑器，原生兼容 `pi-subagent-manager` 方向键导航。 |
 
 `pi-subagent-manager@1.17.0` 尚未发布活动事件（[上游 #116](https://github.com/championswimmer/pi-subagent-manager/issues/116)）。安装或重装该版本后，在 `~/.pi` 执行 `git apply agent/extensions/subagent-goal-bridge/pi-subagent-manager-1.17.0.patch`，再 `/reload`。升级后先核对事件是否已支持。缺少事件时 bridge 不会抑制自动续跑。
-
-`pi-powerline-footer@0.22.0` 也带一个本地补丁：它包住前一个扩展安装的编辑器组件，却不把按键透传给内层，导致 `pi-subagent-manager` 的「空输入框按 ← 打开 subagent browser、按 → 折叠」失效（`/agents tree` 不受影响）。补丁让 Powerline 编辑器把**自己没有处理**的按键转给内层编辑器；外层已处理（移动光标、改文本、弹出补全）的按键不会重复处理，粘贴不透传。全新安装或重装后，在 `~/.pi` 执行 `git apply agent/extensions/subagent-goal-bridge/pi-powerline-footer-0.22.0.patch`，再 `/reload`。升级 Powerline 后先核对上游是否已修复（它声明支持包住前一个编辑器，但 0.22.0 为止没有透传输入）；若已修复，删除这个补丁即可。
 
 ## 技能与子 agent
 
