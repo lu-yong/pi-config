@@ -99,7 +99,7 @@ function styleBodyLine(rawLine: string, theme: ConfirmTheme): string {
 function wrapBody(body: string, width: number, theme: ConfirmTheme): string[] {
 	const safeWidth = Math.max(1, width);
 	const out: string[] = [];
-	for (const rawLine of body.split("\n")) {
+	for (const rawLine of body.split(/\r?\n/)) {
 		if (rawLine === "") {
 			out.push("");
 			continue;
@@ -195,14 +195,33 @@ export function createConfirmOverlayComponent(options: {
 	};
 
 	const render = (width: number): string[] => {
-		const outerWidth = Math.max(10, width);
-		const inner = Math.max(1, outerWidth - 2);
-		const contentWidth = Math.max(1, inner - 2);
+		const outerWidth = Math.max(1, width);
 		const terminalRows = options.tui?.terminal?.rows ?? 24;
-		const maxOverlayRows = Math.max(10, Math.floor(terminalRows * 0.82));
+		const maxOverlayRows = Math.max(1, Math.min(Math.max(1, terminalRows - 2), Math.floor(terminalRows * 0.82)));
+
+		if (outerWidth < 6) {
+			const plain = (text: string) => truncateToWidth(text, outerWidth, "…", true);
+			const bodyBudget = Math.max(1, maxOverlayRows - (1 + choices.length));
+			const wrapped = wrapBody(options.body, outerWidth, theme);
+			const viewportHeight = Math.max(1, Math.min(wrapped.length, bodyBudget));
+			lastTotalLines = wrapped.length;
+			lastViewportHeight = viewportHeight;
+			const scrollLimit = Math.max(0, wrapped.length - viewportHeight);
+			if (scrollTop > scrollLimit) scrollTop = scrollLimit;
+			const out: string[] = [plain(options.title)];
+			for (let i = 0; i < viewportHeight; i++) out.push(plain(wrapped[scrollTop + i] ?? ""));
+			for (let i = 0; i < choices.length; i++) {
+				const marker = i === selectedIndex ? ">" : " ";
+				out.push(plain(`${marker}${i + 1}.${choices[i]}`));
+			}
+			return out;
+		}
+
+		const inner = outerWidth - 2;
+		const contentWidth = Math.max(1, inner - 2);
 		// Fixed chrome: top border, header row, divider, divider, choices, hint row, bottom border.
 		const chromeRows = 6 + choices.length;
-		const maxBodyHeight = Math.max(3, maxOverlayRows - chromeRows);
+		const maxBodyHeight = Math.max(1, maxOverlayRows - chromeRows);
 
 		const { lines: wrapped, hasScrollbar } = computeWrapped(contentWidth, maxBodyHeight);
 		const viewportHeight = Math.max(1, Math.min(wrapped.length, maxBodyHeight));
@@ -228,10 +247,11 @@ export function createConfirmOverlayComponent(options: {
 
 		const scrollLabel =
 			scrollLimit > 0 ? `${scrollTop + 1}-${Math.min(wrapped.length, scrollTop + viewportHeight)} / ${wrapped.length}` : "";
-		const titleMaxWidth = scrollLabel ? Math.max(1, contentWidth - scrollLabel.length - 1) : contentWidth;
+		const showScrollLabel = scrollLabel.length > 0 && contentWidth >= scrollLabel.length + 2;
+		const titleMaxWidth = showScrollLabel ? Math.max(1, contentWidth - scrollLabel.length - 1) : contentWidth;
 		const titleText = theme.bold(truncateToWidth(options.title, titleMaxWidth, "…"));
-		const headerGap = scrollLabel ? Math.max(1, contentWidth - visibleWidth(titleText) - scrollLabel.length) : 0;
-		const headerRow = scrollLabel ? titleText + " ".repeat(headerGap) + theme.fg("dim", scrollLabel) : titleText;
+		const headerGap = showScrollLabel ? Math.max(1, contentWidth - visibleWidth(titleText) - scrollLabel.length) : 0;
+		const headerRow = showScrollLabel ? titleText + " ".repeat(headerGap) + theme.fg("dim", scrollLabel) : titleText;
 
 		const out: string[] = [topBorder, paddedLine(headerRow), divider];
 
@@ -266,7 +286,7 @@ export function createConfirmOverlayComponent(options: {
 			}
 		}
 
-		const quickHint = choices.length > 1 ? `1-${choices.length} pick · ` : "";
+		const quickHint = choices.length > 1 ? `1-${Math.min(9, choices.length)} pick · ` : "";
 		const hint =
 			scrollLimit > 0
 				? `↑/↓ select · j/k PgUp/PgDn scroll · g/G top/end · ${quickHint}enter confirm · esc cancel`

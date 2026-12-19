@@ -16,6 +16,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { isSessionModelOverride, type SessionModelOverride } from "./settings.ts";
+
 export const PLANS_DIR = ".pi/plans";
 export const DESIGN_FILE = "design.md";
 export const STATE_ENTRY = "goal-plan";
@@ -38,6 +40,8 @@ export type ConfirmedPlan = {
 	sent?: boolean;
 	/** The settings shown at confirmation. Other settings may require a new confirmation. */
 	confirmedWith?: ConfirmedSettings;
+	/** Model and/or thinking level to apply in the new implementation session. */
+	newSessionOverride?: SessionModelOverride;
 };
 
 /** The pi-goal-x settings that change what a confirmed objective does. */
@@ -73,6 +77,7 @@ function isDraftState(value: unknown): value is DraftState {
 	if (state.clearContext !== undefined && typeof state.clearContext !== "boolean") return false;
 	if (state.handoffSession !== undefined && (typeof state.handoffSession !== "string" || !path.isAbsolute(state.handoffSession) || state.clearContext !== true)) return false;
 	if (state.sent !== undefined && typeof state.sent !== "boolean") return false;
+	if (state.newSessionOverride !== undefined && !isSessionModelOverride(state.newSessionOverride)) return false;
 	return state.confirmedWith === undefined || isConfirmedSettings(state.confirmedWith);
 }
 

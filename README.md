@@ -43,7 +43,7 @@
 | 扩展 | 用途与入口 |
 |---|---|
 | `readonly-mode` | 通过 `pi --readonly`、`/readonly` 或 `Ctrl+Alt+R` 启用或切换只读模式；仅可在 agent 空闲时切换。该模式限制文件修改工具和 bash 命令，但不约束所有自定义工具或 MCP，因此不是完整沙箱。 |
-| `goal-plan` | 通过 `/plan <主题>` 分 3 阶段（现状、设计、Story）起草实现计划，写入 `.pi/plans/<计划>/design.md`。起草期间只允许改计划目录，bash 只读、不联网、不运行项目代码，其他工具只放行无副作用的。确认时可在当前会话开始。会话保存到磁盘时，也可选 **Yes, clear context and implement** 在新会话用定稿开始，原会话可通过 `/resume` 找回。执行由 `pi-goal-x` 管理，有需要时从设计稿提议任务树。交接失败或 reload 后可用 `/plan-start-goal` 重试，已有的实施会话会被复用。`/plan-cancel` 结束起草。依赖 `pi-goal-x`。 |
+| `goal-plan` | 通过 `/plan <主题>` 分 3 阶段（现状、设计、Story）起草实现计划，写入 `.pi/plans/<计划>/design.md`。起草期间只允许改计划目录，bash 只读、不联网、不运行项目代码，其他工具只放行无副作用的。确认时以可滚动浮窗展示目标契约，可在当前会话开始；会话保存到磁盘时，也可选 **Yes, clear context and implement** 在新会话用定稿开始，原会话可通过 `/resume` 找回。可在 `~/.pi/agent/goal-plan-settings.json` 中预设新会话的 `provider`、`model`、`thinkingLevel` 与默认顺序 `mode`（`"preset"` / `"current"`），确认浮窗会同时提供使用预设与跟随当前会话两个新会话选项。执行由 `pi-goal-x` 管理，有需要时从设计稿提议任务树。交接失败或 reload 后可用 `/plan-start-goal` 重试，已有的实施会话会被复用。`/plan-cancel` 结束起草。依赖 `pi-goal-x`。 |
 | `qna` | 在回复结束后提取问题并提供交互式回答界面，也可通过 `/qna` 手动调用。`pi-goal-x` 的目标运行时不弹出。 |
 | `extmgr` | 通过 `/extmgr` 管理已安装 npm 包的启用状态；修改后在界面中应用并重载。独立扩展不在管理范围内。 |
 | `subagent-goal-bridge` | 把 `pi-subagent:activity` 的异步线程数转发给 `pi-goal:busy`，等待后台子 agent 时暂缓目标自动续跑。需要下方的 manager 补丁。 |

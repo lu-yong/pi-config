@@ -21,7 +21,7 @@ afterEach(() => {
 type GoalXMode = "answer" | "refuse" | "silent" | "absent";
 type Entry = { type: string; customType?: string; data?: unknown; message?: unknown };
 type HarnessOptions = {
-	choice?: "clear" | "draft";
+	choice?: "clear" | "clear-current" | "draft";
 	goalX?: GoalXMode;
 	objectiveMaxChars?: number;
 	disableContracts?: boolean;
@@ -32,7 +32,13 @@ type HarnessOptions = {
 	ephemeral?: boolean;
 	storage?: SessionManager;
 	cwd?: string;
+	agentDir?: string;
 	sessionId?: string;
+	model?: { provider: string; id: string };
+	replacementModel?: { provider: string; id: string };
+	thinkingLevel?: string;
+	availableModels?: Array<{ provider: string; id: string; auth?: boolean; throwError?: string }>;
+	setModelGate?: () => Promise<void>;
 };
 
 /**
@@ -44,18 +50,21 @@ function harness(initial: HarnessOptions = {}) {
 	const options = { ...initial };
 	const cwd = options.cwd ?? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "goal-plan-adapter-")));
 	if (!options.cwd) temp.push(cwd);
+	const agentDir = options.agentDir ?? cwd;
 	const sessionId = options.sessionId ?? "s1";
 	const sessionFile = options.ephemeral ? undefined : options.storage?.getSessionFile() ?? path.join(cwd, `${sessionId}.jsonl`);
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, Handler>();
 	const tools = new Map<string, any>();
 	const branch: Entry[] = options.storage?.getBranch() ?? [];
-	const replacements: Array<{ parent: string; file: string; branch: Entry[] }> = [];
+	const replacements: Array<{ parent: string; file: string; branch: Entry[]; modelChanges: any[]; thinkingChanges: string[] }> = [];
 	const resumed: string[] = [];
 	const sent: Array<{ message: any; options: any }> = [];
 	const notices: Array<[string, string]> = [];
 	const statuses: Array<string | undefined> = [];
 	const confirms: Array<{ title: string; choices: string[]; opts: any }> = [];
+	const modelChanges: any[] = [];
+	const thinkingChanges: string[] = [];
 	const events = createEventBus();
 	const rpc: any[] = [];
 	let goalX: GoalXMode = options.goalX ?? "answer";
@@ -92,7 +101,7 @@ function harness(initial: HarnessOptions = {}) {
 	const userMessages: Array<{ text: string; options: any }> = [];
 	let idle = true;
 	const runReplacement = async (storage: SessionManager, reason: "new" | "resume", withSession: (replacement: any) => Promise<void>) => {
-		const next = harness({ ...options, cwd, storage, sessionId: "s2", goalX, focusedObjective: undefined });
+		const next = harness({ ...options, cwd, agentDir, storage, sessionId: "s2", goalX, focusedObjective: undefined, model: options.replacementModel });
 		await next.event("session_start", { reason });
 		await withSession({ sendUserMessage: (text: string) => {
 			const [name, ...args] = text.slice(1).split(" ");
@@ -100,11 +109,15 @@ function harness(initial: HarnessOptions = {}) {
 		} });
 		rpc.push(...next.rpc);
 		notices.push(...next.notices);
-		return next.branch;
+		return { branch: next.branch, modelChanges: next.modelChanges, thinkingChanges: next.thinkingChanges };
 	};
 	const ctx: any = {
 		cwd,
 		hasUI: true,
+		model: options.model,
+		modelRegistry: {
+			find: (provider: string, id: string) => options.availableModels?.find((m) => m.provider === provider && m.id === id),
+		},
 		isIdle: () => idle,
 		abort: () => { aborts++; },
 		sessionManager: { getBranch: () => branch, getSessionId: () => sessionId, getSessionFile: () => sessionFile },
@@ -129,8 +142,8 @@ function harness(initial: HarnessOptions = {}) {
 			}
 			await setup(storage);
 			if (failure === "after-persistence") throw new Error("replacement bind failed");
-			const nextBranch = await runReplacement(storage, "new", withSession);
-			replacements.push({ parent: parentSession, file, branch: nextBranch });
+			const nextResult = await runReplacement(storage, "new", withSession);
+			replacements.push({ parent: parentSession, file, ...nextResult });
 			return { cancelled: false };
 		},
 		switchSession: async (file: string, { withSession }: any) => {
@@ -145,6 +158,7 @@ function harness(initial: HarnessOptions = {}) {
 			select: async (title: string, choices: string[], opts: any) => {
 				confirms.push({ title, choices, opts });
 				if (confirmGate) await confirmGate;
+				if (options.choice === "clear-current") return choices.find((choice) => choice.includes("follow current session")) ?? choices.find((choice) => choice.startsWith("Yes, clear context"));
 				if (options.choice === "clear") return choices.find((choice) => choice.startsWith("Yes, clear context"));
 				return options.choice === "draft" ? choices.at(-1) : choices[0];
 			},
@@ -170,9 +184,19 @@ function harness(initial: HarnessOptions = {}) {
 		},
 		getCommands: () => (goalX === "absent" ? [] : [{ name: "goal-settings" }]),
 		getAllTools: () => [{ name: "mcp__docs__search", annotations: { readOnlyHint: true } }],
+		getThinkingLevel: () => options.thinkingLevel,
+		setModel: async (model: any) => {
+			if (options.setModelGate) await options.setModelGate();
+			modelChanges.push(model);
+			if (model.throwError) throw new Error(model.throwError);
+			return model.auth !== false;
+		},
+		setThinkingLevel: (level: string) => {
+			thinkingChanges.push(level);
+		},
 		events,
 	};
-	goalPlan(pi as never);
+	goalPlan(pi as never, { agentDir });
 	const command = (name: string, args = "") => commands.get(name)!(args, ctx);
 	const event = (name: string, payload: unknown = {}) => handlers.get(name)?.(payload, ctx);
 	const propose = (params: Record<string, unknown>, signal?: AbortSignal) => tools.get(PROPOSE_TOOL)!.execute("call", params, signal, undefined, ctx);
@@ -196,6 +220,7 @@ function harness(initial: HarnessOptions = {}) {
 	const plan = () => path.join(".pi", "plans", latestState().slug);
 	return {
 		cwd, branch, replacements, resumed, sent, notices, statuses, confirms, rpc, userMessages, tools, handlers, commands,
+		modelChanges, thinkingChanges,
 		command, event, propose, section, settle, latestState, plan,
 		allowNewSession: () => { options.cancelNewSession = false; },
 		setIdle: (value: boolean) => { idle = value; },
@@ -752,4 +777,166 @@ test("/plan-cancel ends drafting or drops a confirmed plan, keeping the files", 
 	await h.event("session_tree");
 	assert.equal((await h.section())["goal-plan"], null, "after a restore the section is cleared once");
 	assert.equal(await h.event("tool_call", { toolName: "write", input: { path: "src/a.ts" } }), undefined);
+});
+
+test("new-session preset offers preset and current choices and applies model + thinking level in the fresh session", async () => {
+	const availableModels = [
+		{ provider: "magpie", id: "desktop/group/glm-flash" },
+		{ provider: "openai", id: "gpt-5" },
+	];
+	const h = harness({
+		choice: "clear",
+		model: { provider: "openai", id: "gpt-5" },
+		thinkingLevel: "medium",
+		availableModels,
+	});
+	fs.writeFileSync(
+		path.join(h.cwd, "goal-plan-settings.json"),
+		JSON.stringify({
+			newSession: {
+				provider: "magpie",
+				model: "desktop/group/glm-flash",
+				thinkingLevel: "high",
+			},
+		}),
+	);
+	await readyToPropose(h);
+	const proposal = await h.propose(contract);
+	assert.equal(proposal.isError, undefined);
+	assert.deepEqual(h.confirms[0].choices, [
+		"Yes, implement in this session",
+		"Yes, clear context and implement (magpie/desktop/group/glm-flash, thinking: high)",
+		"Yes, clear context and implement (follow current session)",
+		"Keep drafting",
+	]);
+	await h.settle();
+	assert.equal(h.replacements.length, 1);
+	assert.deepEqual(h.replacements[0].modelChanges, [{ provider: "magpie", id: "desktop/group/glm-flash" }]);
+	assert.deepEqual(h.replacements[0].thinkingChanges, ["high"]);
+});
+
+test("choosing follow-current-session carries the drafting session model and thinking level into the fresh session", async () => {
+	const availableModels = [
+		{ provider: "magpie", id: "desktop/group/glm-flash" },
+		{ provider: "openai", id: "gpt-5" },
+	];
+	const h = harness({
+		choice: "clear-current",
+		model: { provider: "openai", id: "gpt-5" },
+		thinkingLevel: "low",
+		availableModels,
+	});
+	fs.writeFileSync(
+		path.join(h.cwd, "goal-plan-settings.json"),
+		JSON.stringify({
+			newSession: {
+				mode: "current",
+				provider: "magpie",
+				model: "desktop/group/glm-flash",
+				thinkingLevel: "high",
+			},
+		}),
+	);
+	await readyToPropose(h);
+	await h.propose(contract);
+	// With mode: "current", follow-current-session is listed ahead of the preset
+	assert.deepEqual(h.confirms[0].choices, [
+		"Yes, implement in this session",
+		"Yes, clear context and implement (follow current session)",
+		"Yes, clear context and implement (magpie/desktop/group/glm-flash, thinking: high)",
+		"Keep drafting",
+	]);
+	await h.settle();
+	assert.equal(h.replacements.length, 1);
+	assert.deepEqual(h.replacements[0].modelChanges, [{ provider: "openai", id: "gpt-5" }]);
+	assert.deepEqual(h.replacements[0].thinkingChanges, ["low"]);
+});
+
+test("unavailable preset model warns without blocking goal creation", async () => {
+	const h = harness({
+		choice: "clear",
+		availableModels: [],
+	});
+	fs.writeFileSync(
+		path.join(h.cwd, "goal-plan-settings.json"),
+		JSON.stringify({
+			provider: "magpie",
+			model: "missing-model",
+			thinking_level: "xhigh",
+		}),
+	);
+	await readyToPropose(h);
+	await h.propose(contract);
+	await h.settle();
+	assert.equal(h.replacements.length, 1);
+	assert.deepEqual(h.replacements[0].thinkingChanges, ["xhigh"]);
+	assert.ok(h.notices.some(([msg, level]) => level === "warning" && msg.includes("magpie/missing-model")));
+	assert.equal(h.rpc.filter((request) => request.method === "action").length, 1, "goal is still created");
+});
+
+test("setModel auth failure or throw warns without aborting thinkingLevel or goal creation", async () => {
+	const h = harness({
+		choice: "clear",
+		availableModels: [{ provider: "magpie", id: "broken-oauth", throwError: "OAuth refresh failed" }],
+	});
+	fs.writeFileSync(
+		path.join(h.cwd, "goal-plan-settings.json"),
+		JSON.stringify({
+			newSession: { provider: "magpie", model: "broken-oauth", thinkingLevel: "high" },
+		}),
+	);
+	await readyToPropose(h);
+	await h.propose(contract);
+	await h.settle();
+	assert.equal(h.replacements.length, 1);
+	assert.deepEqual(h.replacements[0].thinkingChanges, ["high"]);
+	assert.ok(h.notices.some(([msg, level]) => level === "warning" && msg.includes("OAuth refresh failed")));
+	assert.equal(h.rpc.filter((request) => request.method === "action").length, 1, "goal is still created");
+});
+
+test("choosing implement-in-this-session ignores new-session preset and skips model changes", async () => {
+	const h = harness({
+		model: { provider: "openai", id: "gpt-5" },
+		thinkingLevel: "low",
+		availableModels: [{ provider: "magpie", id: "glm-flash" }],
+	});
+	fs.writeFileSync(
+		path.join(h.cwd, "goal-plan-settings.json"),
+		JSON.stringify({ newSession: { provider: "magpie", model: "glm-flash", thinkingLevel: "high" } }),
+	);
+	await readyToPropose(h);
+	await h.propose(contract);
+	await h.settle();
+	assert.equal(h.replacements.length, 0);
+	assert.deepEqual(h.modelChanges, []);
+	assert.deepEqual(h.thinkingChanges, []);
+});
+
+test("session_shutdown during pending setModel stops thinkingLevel and warning writes", async () => {
+	let releaseSetModel!: () => void;
+	const gate = new Promise<void>((resolve) => { releaseSetModel = resolve; });
+	const storage = SessionManager.create(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "goal-plan-race-"))), undefined);
+	temp.push(path.dirname(storage.getSessionFile()!));
+	storage.appendCustomEntry(STATE_ENTRY, {
+		phase: "confirmed",
+		slug: "20260401-120000-race",
+		topic: "race",
+		objective: "=== Goal ===\nObjective: test",
+		newSessionOverride: { provider: "magpie", model: "slow-model", thinkingLevel: "high" },
+	});
+	const h = harness({
+		cwd: path.dirname(storage.getSessionFile()!),
+		storage,
+		availableModels: [{ provider: "magpie", id: "slow-model", auth: false }],
+		setModelGate: () => gate,
+	});
+	await h.event("session_start", { reason: "resume" });
+	const noticesBefore = h.notices.length;
+	const pending = h.command(START_GOAL_COMMAND);
+	await new Promise((resolve) => setImmediate(resolve));
+	await h.event("session_shutdown", { reason: "new" });
+	releaseSetModel();
+	await pending;
+	assert.deepEqual(h.thinkingChanges, [], "must not set thinking level after session shutdown");
+	assert.deepEqual(h.notices.slice(noticesBefore), [], "must not emit warning after session shutdown");
 });

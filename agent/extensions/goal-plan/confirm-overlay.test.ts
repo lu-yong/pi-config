@@ -210,3 +210,34 @@ test("confirmGoalProposal uses overlay in TUI mode and falls back to select othe
 	});
 	assert.equal(abortedChoice, undefined);
 });
+
+test("respects width invariants on narrow widths, short terminals, ANSI themes, and CRLF bodies", () => {
+	const ansiTheme = {
+		fg: (_color: string, text: string) => `\u001b[36m${text}\u001b[0m`,
+		bg: (_color: string, text: string) => `\u001b[44m${text}\u001b[0m`,
+		bold: (text: string) => `\u001b[1m${text}\u001b[0m`,
+	};
+	const fourChoices = [...CHOICES, "Extra option"];
+	const crlfBody = makeLongBody().replace(/\n/g, "\r\n");
+
+	for (const width of [4, 8, 14, 24, 60]) {
+		const component = createConfirmOverlayComponent({
+			title: "Create this goal and start implementing it?",
+			body: crlfBody,
+			choices: fourChoices,
+			tui: { terminal: { rows: 14 } },
+			theme: ansiTheme,
+			done: () => {},
+		});
+		const lines = component.render(width);
+		for (const line of lines) {
+			assert.ok(visibleWidth(line) <= width, `width ${width}: got visibleWidth ${visibleWidth(line)}`);
+			assert.equal(line.includes("\r"), false, "no raw CR emitted");
+		}
+		if (width >= 24) {
+			// On a 14-row terminal, maxOverlayRows = min(12, floor(14 * 0.82)) = 11 -> 10 chrome + 1 body = 11 rows
+			assert.ok(lines.length <= 11, `expected <= 11 rows on 14-row terminal, got ${lines.length}`);
+			assert.match(lines.join("\n"), /4\. Extra option/, "all choices remain visible on short terminal");
+		}
+	}
+});

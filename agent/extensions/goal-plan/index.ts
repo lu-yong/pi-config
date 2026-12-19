@@ -29,7 +29,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { Type } from "typebox";
-import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, parseSessionEntries, SessionManager } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, parseSessionEntries, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { createGoal, type EventBus, focusedGoalObjective, goalCreationSettings, isGoalXLoaded } from "../goal-x-rpc/rpc.ts";
 import { confirmGoalProposal } from "./confirm-overlay.ts";
@@ -51,6 +51,15 @@ import {
 	verifyCommand,
 } from "./plan.ts";
 import { draftingSection, draftingStartMessage } from "./prompts.ts";
+import {
+	formatSessionOverride,
+	type GoalPlanSettings,
+	isThinkingLevel,
+	parseGoalPlanSettings,
+	resolveNewSessionOverride,
+	type SessionModelOverride,
+	SETTINGS_FILE,
+} from "./settings.ts";
 
 export const PROPOSE_TOOL = "propose_plan_goal";
 export const START_GOAL_COMMAND = "plan-start-goal";
@@ -60,6 +69,72 @@ const MESSAGE_TYPE = "goal-plan";
 const KEEP_CONTEXT = "Yes, implement in this session";
 const CLEAR_CONTEXT = "Yes, clear context and implement";
 const KEEP_DRAFTING = "Keep drafting";
+
+export interface GoalPlanOptions {
+	/** Override the directory holding `goal-plan-settings.json` (defaults to Pi's agent dir). */
+	agentDir?: string;
+}
+
+function loadGoalPlanSettings(agentDir: string): GoalPlanSettings {
+	const file = path.join(agentDir, SETTINGS_FILE);
+	let raw: string | undefined;
+	try {
+		raw = fs.readFileSync(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return parseGoalPlanSettings(undefined);
+		return {
+			newSessionMode: "preset",
+			warnings: [`Could not read ${SETTINGS_FILE}: ${error instanceof Error ? error.message : String(error)}`],
+		};
+	}
+	return parseGoalPlanSettings(raw);
+}
+
+function currentSessionOverride(ctx: ExtensionContext, pi: ExtensionAPI): SessionModelOverride | undefined {
+	const provider = ctx.model?.provider?.trim();
+	const model = ctx.model?.id?.trim();
+	const thinking = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
+	const thinkingLevel = isThinkingLevel(thinking) ? thinking : undefined;
+	const override: SessionModelOverride = {
+		...(provider && model ? { provider, model } : {}),
+		...(thinkingLevel ? { thinkingLevel } : {}),
+	};
+	return override.provider || override.thinkingLevel ? override : undefined;
+}
+
+async function applySessionOverride(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	override: SessionModelOverride,
+	isCurrent: () => boolean,
+): Promise<void> {
+	if (override.provider && override.model) {
+		const label = `${override.provider}/${override.model}`;
+		const alreadySelected = ctx.model?.provider === override.provider && ctx.model?.id === override.model;
+		if (!alreadySelected) {
+			const found = ctx.modelRegistry?.find(override.provider, override.model);
+			if (!found) {
+				ctx.ui.notify(`Configured implementation model ${label} was not found; keeping the session's current model.`, "warning");
+			} else if (typeof pi.setModel === "function") {
+				try {
+					const ok = await pi.setModel(found);
+					if (!isCurrent()) return;
+					if (!ok) {
+						ctx.ui.notify(`Configured implementation model ${label} has no available authentication; keeping the session's current model.`, "warning");
+					}
+				} catch (error) {
+					if (!isCurrent()) return;
+					const detail = error instanceof Error ? error.message : String(error);
+					ctx.ui.notify(`Could not switch to configured implementation model ${label} (${detail}); keeping the session's current model.`, "warning");
+				}
+			}
+		}
+	}
+	if (!isCurrent()) return;
+	if (override.thinkingLevel && typeof pi.setThinkingLevel === "function") {
+		pi.setThinkingLevel(override.thinkingLevel);
+	}
+}
 
 /**
  * Why the confirmed objective would not do what the user confirmed under the
@@ -109,7 +184,8 @@ function savedHandoff(cwd: string, source: string, destination: string, plan: Co
 	return current.phase === "confirmed" && current.slug === plan.slug ? "pending" : "handled";
 }
 
-export default function goalPlan(pi: ExtensionAPI): void {
+export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}): void {
+	const settingsDir = () => options.agentDir ?? getAgentDir();
 	let state: DraftState = { phase: "idle" };
 	let sectionActive = false;
 	/** The run in which the user confirmed: its remaining tool calls are blocked, and it hands off when it settles. */
@@ -320,6 +396,11 @@ export default function goalPlan(pi: ExtensionAPI): void {
 			}
 			// pi-goal-x starts a new goal only when no run is in progress; a run may have started while we waited.
 			if (!ctx.isIdle()) return deferUntilSettled();
+			if (confirmed.newSessionOverride) {
+				await applySessionOverride(pi, ctx, confirmed.newSessionOverride, () => mine === generation);
+				if (mine !== generation) return;
+				if (!ctx.isIdle()) return deferUntilSettled();
+			}
 			setState({ ...confirmed, sent: true }, ctx);
 			const result = await createGoal(events, sessionId, confirmed.objective);
 			if (mine !== generation) return;
@@ -390,7 +471,19 @@ export default function goalPlan(pi: ExtensionAPI): void {
 					? `\n\nCompletion contracts are disabled in pi-goal-x (disableContracts): the verification contract is left out and this command will not run:\n  ${command}`
 					: `\n\npi-goal-x will run this command itself before the completion audit:\n  ${command}`;
 			const canClearContext = ctx.sessionManager.getSessionFile() !== undefined;
-			const choices = [KEEP_CONTEXT, ...(canClearContext ? [CLEAR_CONTEXT] : []), KEEP_DRAFTING];
+			const planSettings = loadGoalPlanSettings(settingsDir());
+			for (const warning of planSettings.warnings) ctx.ui.notify(warning, "warning");
+			const preset = planSettings.newSessionPreset;
+			const clearPresetChoice = preset ? `${CLEAR_CONTEXT} (${formatSessionOverride(preset)})` : undefined;
+			const clearCurrentChoice = preset ? `${CLEAR_CONTEXT} (follow current session)` : CLEAR_CONTEXT;
+			const clearChoices = !canClearContext
+				? []
+				: clearPresetChoice
+					? planSettings.newSessionMode === "current"
+						? [clearCurrentChoice, clearPresetChoice]
+						: [clearPresetChoice, clearCurrentChoice]
+					: [CLEAR_CONTEXT];
+			const choices = [KEEP_CONTEXT, ...clearChoices, KEEP_DRAFTING];
 			proposing = true;
 			let choice: string | undefined;
 			try {
@@ -405,7 +498,10 @@ export default function goalPlan(pi: ExtensionAPI): void {
 			}
 			if (signal?.aborted) return fail("The run was cancelled while waiting for confirmation; the plan is still being drafted.");
 			if (state.phase !== "drafting") return fail("The plan changed while waiting for confirmation; nothing was created.");
-			if (choice !== KEEP_CONTEXT && !(choice === CLEAR_CONTEXT && canClearContext)) {
+			const choseClearPreset = canClearContext && clearPresetChoice !== undefined && choice === clearPresetChoice;
+			const choseClearCurrent = canClearContext && choice === clearCurrentChoice;
+			const choseClear = choseClearPreset || choseClearCurrent;
+			if (choice !== KEEP_CONTEXT && !choseClear) {
 				return {
 					content: [{ type: "text" as const, text: "The user did not confirm the goal. Keep drafting: ask what to change, update the plan, then propose again." }],
 					details: { confirmed: false },
@@ -415,9 +511,13 @@ export default function goalPlan(pi: ExtensionAPI): void {
 				contractsDisabled: settings.contractsDisabled,
 				...(settings.objectiveMaxChars ? { objectiveMaxChars: settings.objectiveMaxChars } : {}),
 			};
+			const newSessionOverride = choseClear
+				? resolveNewSessionOverride(choseClearPreset ? preset : undefined, currentSessionOverride(ctx, pi))
+				: undefined;
 			setState({
 				phase: "confirmed", slug: state.slug, topic: state.topic, objective, confirmedWith,
-				...(choice === CLEAR_CONTEXT ? { clearContext: true } : {}),
+				...(choseClear ? { clearContext: true } : {}),
+				...(newSessionOverride ? { newSessionOverride } : {}),
 			}, ctx);
 			confirmingRun = true;
 			return {
