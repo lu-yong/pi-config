@@ -32,6 +32,7 @@ import { Type } from "typebox";
 import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, parseSessionEntries, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { createGoal, type EventBus, focusedGoalObjective, goalCreationSettings, isGoalXLoaded } from "../goal-x-rpc/rpc.ts";
+import { confirmGoalProposal } from "./confirm-overlay.ts";
 import { gateDraftingToolCall } from "./guard.ts";
 import {
 	blueprintReference,
@@ -393,11 +394,12 @@ export default function goalPlan(pi: ExtensionAPI): void {
 			proposing = true;
 			let choice: string | undefined;
 			try {
-				choice = await ctx.ui.select(
-					`Create this goal and start implementing it?\n\n${objective}${commandNote}`,
+				choice = await confirmGoalProposal(ctx, {
+					title: "Create this goal and start implementing it?",
+					body: `${objective}${commandNote}`,
 					choices,
-					{ signal, blockedKind: "permission" },
-				);
+					signal,
+				});
 			} finally {
 				proposing = false;
 			}
