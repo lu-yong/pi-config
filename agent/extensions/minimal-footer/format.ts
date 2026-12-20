@@ -2,10 +2,11 @@ import { basename, sep } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-export type AnsiColor = "blue" | "magenta" | "yellow" | "cyan" | "red";
+export type AnsiColor = "blue" | "magenta" | "yellow" | "cyan" | "red" | "green";
 
 const ANSI_FG: Record<AnsiColor, number> = {
 	red: 31,
+	green: 32,
 	yellow: 33,
 	blue: 34,
 	magenta: 35,
@@ -21,10 +22,14 @@ const ICONS = {
 	tokens: "\u{f04f9}",
 	cacheHit: "\u{f04ce}",
 	totalTime: "\u{f13ab}",
+	subagentCost: "\uf0d6",
 	model: "\u{f06a9}",
 	thinking: "\u{f0208}",
 	context: "\u{f035b}",
 } as const;
+
+export const SUBAGENT_COST_STATUS_KEY = "subagent_cost";
+const SUBAGENT_COST_MAX_FALLBACK_WIDTH = 12;
 
 const CONTEXT_BAR_WIDTH = 16;
 const CONTEXT_WARNING_PERCENT = 70;
@@ -109,6 +114,30 @@ export function formatElapsed(firstMs: number | undefined, nowMs: number): strin
 	const minutes = totalMinutes % 60;
 	if (hours === 0) return `${minutes}m`;
 	return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
+}
+
+const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
+
+export function formatSubagentCost(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const cleaned = sanitizeStatusText(raw.replace(ANSI_SGR_RE, ""));
+	if (!cleaned) return undefined;
+
+	const match = cleaned.match(/\$\s*(\d+(?:,\d{3})*(?:\.\d+)?)/);
+	if (match) {
+		const amount = Number.parseFloat(match[1]!.replace(/,/g, ""));
+		if (!Number.isFinite(amount) || amount <= 0) return "$0";
+		if (amount < 0.01) return "<$0.01";
+		return `$${amount.toFixed(2)}`;
+	}
+
+	const stripped = cleaned.replace(/^(?:subagents?|total)\s*:\s*/i, "").trim();
+	if (!stripped) return undefined;
+	if (visibleWidth(stripped) <= SUBAGENT_COST_MAX_FALLBACK_WIDTH) return stripped;
+	return truncateToWidth(stripped, SUBAGENT_COST_MAX_FALLBACK_WIDTH, "…").replace(
+		ANSI_SGR_RE,
+		"",
+	);
 }
 
 export function formatContextBar(
@@ -253,6 +282,13 @@ export function renderFooterLines(
 		),
 	];
 
+	const subagentCost = formatSubagentCost(
+		snapshot.extensionStatuses.get(SUBAGENT_COST_STATUS_KEY),
+	);
+	if (subagentCost) {
+		line1Right.push(fg("green", `${ICONS.subagentCost} ${subagentCost}`));
+	}
+
 	const line2Left: string[] = [
 		fg("cyan", `${ICONS.model} ${snapshot.modelId ?? "no-model"}`),
 	];
@@ -269,6 +305,7 @@ export function renderFooterLines(
 	];
 
 	const statuses = [...snapshot.extensionStatuses.entries()]
+		.filter(([key]) => key !== SUBAGENT_COST_STATUS_KEY)
 		.sort(([left], [right]) => left.localeCompare(right))
 		.map(([, value]) => sanitizeStatusText(value))
 		.filter((value) => value.length > 0);

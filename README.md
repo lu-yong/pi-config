@@ -46,7 +46,7 @@
 | `qna` | 在回复结束后提取问题并提供交互式回答界面，也可通过 `/qna` 手动调用。`pi-goal-x` 的目标运行时不弹出。 |
 | `extmgr` | 通过 `/extmgr` 管理已安装 npm 包的启用状态；修改后在界面中应用并重载。独立扩展不在管理范围内。 |
 | `subagent-goal-bridge` | 把 `pi-subagent:activity` 的异步线程数转发给 `pi-goal:busy`，等待后台子 agent 时暂缓目标自动续跑。需要下方的 manager 补丁。 |
-| `minimal-footer` | 极简高性能两行状态栏（cwd、git 分支/diff、token、缓存命中率、时长、模型、思考级别、16 格上下文进度条及扩展状态行）；零外部依赖且不接管自定义编辑器，原生兼容 `pi-subagent-manager` 方向键导航。 |
+| `minimal-footer` | 极简高性能两行状态栏（cwd、git 分支/diff、token、缓存命中率、时长、subagent 费用、模型、思考级别、16 格上下文进度条及扩展状态行）；零外部依赖且不接管自定义编辑器，原生兼容 `pi-subagent-manager` 方向键导航。 |
 
 `pi-subagent-manager@1.17.0` 尚未发布活动事件（[上游 #116](https://github.com/championswimmer/pi-subagent-manager/issues/116)）。安装或重装该版本后，在 `~/.pi` 执行 `git apply agent/extensions/subagent-goal-bridge/pi-subagent-manager-1.17.0.patch`，再 `/reload`。升级后先核对事件是否已支持。缺少事件时 bridge 不会抑制自动续跑。
 

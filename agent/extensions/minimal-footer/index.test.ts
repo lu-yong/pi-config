@@ -10,7 +10,9 @@ import {
 	formatCount,
 	formatCwd,
 	formatElapsed,
+	formatSubagentCost,
 	renderFooterLines,
+	SUBAGENT_COST_STATUS_KEY,
 	type FooterSnapshot,
 } from "./format.ts";
 import { createGitDiffTracker, parseShortstat, type ExecResult } from "./git-diff.ts";
@@ -46,6 +48,22 @@ test("formatElapsed formats wall-clock durations", () => {
 	assert.equal(formatElapsed(0, 12 * 60_000), "12m");
 	assert.equal(formatElapsed(0, 60 * 60_000), "1h");
 	assert.equal(formatElapsed(0, 65 * 60_000), "1h 5m");
+});
+
+test("formatSubagentCost compacts subagent status text cleanly", () => {
+	assert.equal(formatSubagentCost(undefined), undefined);
+	assert.equal(formatSubagentCost("   "), undefined);
+	assert.equal(formatSubagentCost("\x1b[32m   \x1b[39m"), undefined);
+	assert.equal(formatSubagentCost("Subagents: "), undefined);
+	assert.equal(formatSubagentCost("Subagents: \uf0d6 $0.0000"), "$0");
+	assert.equal(formatSubagentCost("\uf0d6 $0.0000"), "$0");
+	assert.equal(formatSubagentCost("Subagents: \uf0d6 $0.0042"), "<$0.01");
+	assert.equal(formatSubagentCost("Subagents: \uf0d6 $0.0234"), "$0.02");
+	assert.equal(formatSubagentCost("$\x1b[32m0.0234\x1b[39m"), "$0.02");
+	assert.equal(formatSubagentCost("Total: 💵 $205.0871"), "$205.09");
+	assert.equal(formatSubagentCost("Subagents: $1,234.567"), "$1234.57");
+	assert.equal(formatSubagentCost("Subagents: n/a"), "n/a");
+	assert.equal(formatSubagentCost("Subagents: very-long-custom-label"), "very-long-c…");
 });
 
 test("formatContextBar always renders 16-char bar and switches colors at 70%/90%", () => {
@@ -172,6 +190,49 @@ test("renderFooterLines renders git repo, non-git dir, sanitized statuses, and n
 	assert.equal(nonGitLines.length, 2);
 	const nonGitPlain1 = stripAnsi(nonGitLines[0]!);
 	assert.doesNotMatch(nonGitPlain1, /main|\(\+12,-3\)/);
+
+	// subagent_cost is folded into line 1 right block and excluded from line 3
+	const withSubagentOnly = renderFooterLines(
+		{
+			...base,
+			extensionStatuses: new Map([[SUBAGENT_COST_STATUS_KEY, "Subagents: \uf0d6 $205.0871"]]),
+		},
+		120,
+		mockTheme as never,
+	);
+	assert.equal(withSubagentOnly.length, 2);
+	assert.match(stripAnsi(withSubagentOnly[0]!), /12m • \uf0d6 \$205\.09$/);
+	assert.match(withSubagentOnly[0]!, /\x1b\[32m\uf0d6 \$205\.09\x1b\[39m/);
+
+	// Other extension statuses still render on line 3 without duplicating subagent_cost
+	const withSubagentAndOther = renderFooterLines(
+		{
+			...base,
+			extensionStatuses: new Map([
+				[SUBAGENT_COST_STATUS_KEY, "Subagents: \uf0d6 $0.0000"],
+				["readonly", "readonly"],
+			]),
+		},
+		120,
+		mockTheme as never,
+	);
+	assert.equal(withSubagentAndOther.length, 3);
+	assert.match(stripAnsi(withSubagentAndOther[0]!), /12m • \uf0d6 \$0$/);
+	assert.equal(withSubagentAndOther[2], "<dim>readonly</dim>");
+
+	// Narrow terminal with subagent_cost stays within width bound
+	const narrowWithSubagent = renderFooterLines(
+		{
+			...base,
+			extensionStatuses: new Map([[SUBAGENT_COST_STATUS_KEY, "Subagents: \uf0d6 $205.0871"]]),
+		},
+		30,
+		mockTheme as never,
+	);
+	assert.equal(narrowWithSubagent.length, 2);
+	for (const line of narrowWithSubagent) {
+		assert.ok(visibleWidth(line) <= 30);
+	}
 });
 
 test("parseShortstat parses git diff --shortstat output", () => {
