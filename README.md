@@ -9,7 +9,7 @@
 | `agent/extensions/` | 全局扩展、共享模块及开发测试 |
 | `agent/extensions-settings.json` | 本仓库维护扩展的统一配置文件（按扩展名分节） |
 | `agent/skills/` | 本仓库维护的 `impl-with-spawn` 和 `wayfinder` 技能 |
-| `agent/prompts/` | `/goal-review`、`/wayfinder` 命令模板 |
+| `agent/prompts/` | `/wayfinder`、`/audit-context` 命令模板 |
 | `agent/subagent-manager/agents/` | 自定义 `code-reviewer` 子 agent 定义 |
 | `agent/keybindings.json` | 键位覆盖 |
 | `agent/pi-goal-x-settings.json` | pi-goal-x 全局设置（完成审计模型） |
