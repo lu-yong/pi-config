@@ -1,8 +1,9 @@
 import { basename, sep } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { GitDiffCounts } from "./git-diff.ts";
 
-export type AnsiColor = "blue" | "magenta" | "yellow" | "cyan" | "red" | "green";
+type AnsiColor = "blue" | "magenta" | "yellow" | "cyan" | "red" | "green";
 
 const ANSI_FG: Record<AnsiColor, number> = {
 	red: 31,
@@ -28,7 +29,7 @@ const ICONS = {
 	context: "\u{f035b}",
 } as const;
 
-export const SUBAGENT_COST_STATUS_KEY = "subagent_cost";
+const SUBAGENT_COST_STATUS_KEY = "subagent_cost";
 const SUBAGENT_COST_MAX_FALLBACK_WIDTH = 12;
 
 const CONTEXT_BAR_WIDTH = 16;
@@ -41,11 +42,6 @@ export interface SessionMetrics {
 	cacheReadTokens: number;
 	cacheWriteTokens: number;
 	firstTimestampMs: number | undefined;
-}
-
-export interface GitDiffCounts {
-	insertions: number;
-	deletions: number;
 }
 
 export interface FooterSnapshot {
@@ -62,11 +58,11 @@ export interface FooterSnapshot {
 	extensionStatuses: ReadonlyMap<string, string>;
 }
 
-export function fg(color: AnsiColor, text: string): string {
+function fg(color: AnsiColor, text: string): string {
 	return `\x1b[${ANSI_FG[color]}m${text}\x1b[39m`;
 }
 
-export function formatCwd(cwd: string, home = process.env.HOME): string {
+function formatCwd(cwd: string, home = process.env.HOME): string {
 	const normalized = replaceHome(cwd, home);
 	const parts = normalized.split(/[\\/]+/).filter(Boolean);
 	const isHome = normalized.startsWith("~");
@@ -87,7 +83,7 @@ function replaceHome(path: string, home: string | undefined): string {
 	return path;
 }
 
-export function formatCount(value: number): string {
+function formatCount(value: number): string {
 	if (!Number.isFinite(value) || value <= 0) return "0";
 	if (value < 1000) return `${Math.round(value)}`;
 	if (value < 1_000_000) return `${trimFixed(value / 1000, 1)}k`;
@@ -98,14 +94,14 @@ function trimFixed(value: number, digits: number): string {
 	return value.toFixed(digits).replace(/\.0$/, "");
 }
 
-export function formatCacheHitRate(metrics: SessionMetrics): string {
+function formatCacheHitRate(metrics: SessionMetrics): string {
 	const promptTokens =
 		metrics.inputTokens + metrics.cacheReadTokens + metrics.cacheWriteTokens;
 	const hitRate = promptTokens > 0 ? (metrics.cacheReadTokens / promptTokens) * 100 : 0;
 	return `${hitRate.toFixed(1)}%`;
 }
 
-export function formatElapsed(firstMs: number | undefined, nowMs: number): string {
+function formatElapsed(firstMs: number | undefined, nowMs: number): string {
 	if (firstMs === undefined || !Number.isFinite(firstMs)) return "0m";
 	const ms = nowMs - firstMs;
 	if (!Number.isFinite(ms) || ms <= 0) return "0m";
@@ -118,7 +114,7 @@ export function formatElapsed(firstMs: number | undefined, nowMs: number): strin
 
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 
-export function formatSubagentCost(raw: string | undefined): string | undefined {
+function formatSubagentCost(raw: string | undefined): string | undefined {
 	if (!raw) return undefined;
 	const cleaned = sanitizeStatusText(raw.replace(ANSI_SGR_RE, ""));
 	if (!cleaned) return undefined;
@@ -140,7 +136,7 @@ export function formatSubagentCost(raw: string | undefined): string | undefined 
 	);
 }
 
-export function formatContextBar(
+function formatContextBar(
 	tokens: number | undefined,
 	maxTokens: number | undefined,
 ): { text: string; color: AnsiColor } {
@@ -197,56 +193,6 @@ export function collectSessionMetrics(branch: readonly unknown[]): SessionMetric
 		cacheReadTokens,
 		cacheWriteTokens,
 		firstTimestampMs,
-	};
-}
-
-export interface CachedSessionState {
-	metrics: SessionMetrics;
-	contextTokens: number | undefined;
-	contextMaxTokens: number | undefined;
-}
-
-export function createSessionStateCache(): {
-	get(
-		sessionId: string,
-		leafId: string | null,
-		model: unknown,
-		compute: () => CachedSessionState,
-	): CachedSessionState;
-	reset(): void;
-} {
-	let cachedSessionId: string | undefined;
-	let cachedLeafId: string | null | undefined;
-	let cachedModel: unknown;
-	let cachedState: CachedSessionState | undefined;
-
-	return {
-		get(
-			sessionId: string,
-			leafId: string | null,
-			model: unknown,
-			compute: () => CachedSessionState,
-		): CachedSessionState {
-			if (
-				cachedState !== undefined &&
-				sessionId === cachedSessionId &&
-				leafId === cachedLeafId &&
-				model === cachedModel
-			) {
-				return cachedState;
-			}
-			cachedSessionId = sessionId;
-			cachedLeafId = leafId;
-			cachedModel = model;
-			cachedState = compute();
-			return cachedState;
-		},
-		reset(): void {
-			cachedSessionId = undefined;
-			cachedLeafId = undefined;
-			cachedModel = undefined;
-			cachedState = undefined;
-		},
 	};
 }
 

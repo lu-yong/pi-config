@@ -1,4 +1,7 @@
-import type { GitDiffCounts } from "./format.ts";
+export interface GitDiffCounts {
+	insertions: number;
+	deletions: number;
+}
 
 export interface ExecResult {
 	stdout: string;
@@ -16,7 +19,7 @@ const EMPTY_DIFF: GitDiffCounts = { insertions: 0, deletions: 0 };
 const DEFAULT_TTL_MS = 5000;
 const GIT_TIMEOUT_MS = 500;
 
-export function parseShortstat(output: string | null | undefined): GitDiffCounts {
+function parseShortstat(output: string | null | undefined): GitDiffCounts {
 	if (!output) return EMPTY_DIFF;
 	const insertions = /([0-9]+) insertion/.exec(output)?.[1];
 	const deletions = /([0-9]+) deletion/.exec(output)?.[1];

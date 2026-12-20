@@ -9,10 +9,55 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	collectSessionMetrics,
-	createSessionStateCache,
 	renderFooterLines,
+	type SessionMetrics,
 } from "./format.ts";
 import { createGitDiffTracker, type GitDiffTracker } from "./git-diff.ts";
+
+interface CachedSessionState {
+	metrics: SessionMetrics;
+	contextTokens: number | undefined;
+	contextMaxTokens: number | undefined;
+}
+
+function createSessionStateCache(): {
+	get(
+		sessionId: string,
+		leafId: string | null,
+		model: unknown,
+		compute: () => CachedSessionState,
+	): CachedSessionState;
+	reset(): void;
+} {
+	let cachedSessionId: string | undefined;
+	let cachedLeafId: string | null | undefined;
+	let cachedModel: unknown;
+	let cachedState: CachedSessionState | undefined;
+
+	return {
+		get(sessionId, leafId, model, compute) {
+			if (
+				cachedState !== undefined &&
+				sessionId === cachedSessionId &&
+				leafId === cachedLeafId &&
+				model === cachedModel
+			) {
+				return cachedState;
+			}
+			cachedSessionId = sessionId;
+			cachedLeafId = leafId;
+			cachedModel = model;
+			cachedState = compute();
+			return cachedState;
+		},
+		reset() {
+			cachedSessionId = undefined;
+			cachedLeafId = undefined;
+			cachedModel = undefined;
+			cachedState = undefined;
+		},
+	};
+}
 
 export default function minimalFooter(pi: ExtensionAPI): void {
 	const sessionCache = createSessionStateCache();
