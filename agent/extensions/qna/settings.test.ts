@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, test } from "node:test";
 
 import {
-	DEFAULT_AUTO_EXTRACT,
 	defaultQnaSettings,
-	normalizeQnaModelRef,
-	normalizeQnaSettings,
-	parseQnaSettings,
-	resolveExtractionModel,
+	loadQnaSettings,
+	normalizeQnaSection,
+	resolveExtractionTarget,
 	type QnaSettings,
 } from "./settings.ts";
 
@@ -19,148 +20,188 @@ interface FakeModel {
 const MAIN: FakeModel = { provider: "jucode", id: "gpt-5.6-luna" };
 const CHEAP: FakeModel = { provider: "openrouter", id: "z-ai/glm-5.3-flash" };
 
-function resolve(settings: QnaSettings, options: { find?: FakeModel | undefined; hasAuth?: boolean } = {}) {
-	return resolveExtractionModel<FakeModel>({
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function makeAgentDir(rawContent?: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qna-settings-"));
+	tempDirs.push(dir);
+	if (rawContent !== undefined) {
+		fs.writeFileSync(path.join(dir, "extensions-settings.json"), rawContent, "utf8");
+	}
+	return dir;
+}
+
+function resolve(
+	settings: QnaSettings,
+	options: {
+		find?: FakeModel | undefined;
+		hasConfiguredAuth?: boolean;
+		resolveAuth?: (model: FakeModel) => Promise<boolean>;
+	} = {},
+) {
+	return resolveExtractionTarget<FakeModel>({
 		settings,
 		mainModel: MAIN,
-		mainModelId: MAIN.id,
 		find: () => ("find" in options ? options.find : CHEAP),
-		hasAuth: () => options.hasAuth !== false,
+		hasConfiguredAuth: () => options.hasConfiguredAuth !== false,
+		resolveAuth: options.resolveAuth ?? (async () => true),
 	});
 }
 
 function settingsFor(model: unknown): QnaSettings {
-	return normalizeQnaSettings({ qna: { model } });
+	return normalizeQnaSection({ model });
 }
 
-// ---- autoExtract ----
+// ---- loadQnaSettings ----
 
-test("autoExtract defaults to enabled when nothing is configured", () => {
-	assert.equal(DEFAULT_AUTO_EXTRACT, true);
+test("autoExtract defaults to enabled when file or section is missing", () => {
 	assert.equal(defaultQnaSettings().autoExtract, true);
-	assert.equal(parseQnaSettings(undefined).autoExtract, true);
-	assert.equal(parseQnaSettings("{}").autoExtract, true);
-	assert.equal(parseQnaSettings('{"qna":{}}').autoExtract, true);
+	assert.deepEqual(loadQnaSettings(makeAgentDir()), defaultQnaSettings());
+	assert.deepEqual(loadQnaSettings(makeAgentDir("{}")), defaultQnaSettings());
+	assert.deepEqual(loadQnaSettings(makeAgentDir('{"qna":{}}')), defaultQnaSettings());
 });
 
-test("autoExtract can be switched off", () => {
-	assert.equal(parseQnaSettings('{"qna":{"autoExtract":false}}').autoExtract, false);
-	assert.equal(parseQnaSettings('{"qna":{"autoExtract":true}}').autoExtract, true);
-});
-
-test("a non-boolean autoExtract falls back to the default instead of being coerced", () => {
+test("autoExtract can be switched off and non-boolean values fall back to default", () => {
+	assert.equal(loadQnaSettings(makeAgentDir('{"qna":{"autoExtract":false}}')).autoExtract, false);
+	assert.equal(loadQnaSettings(makeAgentDir('{"qna":{"autoExtract":true}}')).autoExtract, true);
 	for (const raw of ['{"qna":{"autoExtract":"false"}}', '{"qna":{"autoExtract":0}}', '{"qna":{"autoExtract":null}}']) {
-		assert.equal(parseQnaSettings(raw).autoExtract, true, raw);
+		assert.equal(loadQnaSettings(makeAgentDir(raw)).autoExtract, true, raw);
 	}
 });
 
-test("a broken settings file degrades to the defaults without throwing", () => {
+test("a broken settings file degrades to defaults without throwing", () => {
 	for (const raw of ["", "   ", "not json", "{", '{"qna":', '{"qna":"on"}', '{"qna":[1,2]}', "[]", '"text"', "null"]) {
-		assert.deepEqual(parseQnaSettings(raw), defaultQnaSettings(), JSON.stringify(raw));
+		assert.deepEqual(loadQnaSettings(makeAgentDir(raw)), defaultQnaSettings(), JSON.stringify(raw));
 	}
 });
 
-// ---- qna.model 规范化 ----
+test("normalizeQnaSection distinguishes absent model from invalid model and flags invalid thinking", () => {
+	assert.equal(normalizeQnaSection({}).modelConfigured, false);
+	assert.equal(normalizeQnaSection({ model: null }).modelConfigured, false);
+	assert.equal(normalizeQnaSection({ model: "glm" }).modelConfigured, true);
+	assert.equal(normalizeQnaSection({ model: "glm" }).model, null);
 
-test("normalizeQnaModelRef accepts a well-formed reference", () => {
-	assert.deepEqual(normalizeQnaModelRef({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "low" }), {
-		provider: "openrouter",
-		id: "z-ai/glm-5.3-flash",
-		thinking: "low",
-		invalidThinking: false,
-	});
+	assert.deepEqual(
+		normalizeQnaSection({ model: { provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "low" } }).model,
+		{ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "low", invalidThinking: false },
+	);
+	assert.deepEqual(
+		normalizeQnaSection({ model: { provider: "openrouter", id: "glm", thinking: "ultra" } }).model,
+		{ provider: "openrouter", id: "glm", thinking: null, invalidThinking: true },
+	);
 });
 
-test("normalizeQnaModelRef rejects missing or mistyped provider/id", () => {
-	for (const raw of [
-		undefined,
-		null,
-		"openrouter/glm",
-		[],
-		{},
-		{ provider: "openrouter" },
-		{ id: "glm" },
-		{ provider: "", id: "glm" },
-		{ provider: "openrouter", id: "  " },
-		{ provider: 1, id: "glm" },
-		{ provider: "openrouter", id: { name: "glm" } },
-	]) {
-		assert.equal(normalizeQnaModelRef(raw), null, JSON.stringify(raw));
-	}
+// ---- resolveExtractionTarget (sync + async fallback) ----
+
+test("an unconfigured extraction model silently uses the main model", async () => {
+	const resolved = await resolve(defaultQnaSettings());
+	assert.deepEqual(resolved, { ok: true, model: MAIN, thinking: undefined, notices: [] });
 });
 
-test("an invalid thinking level is flagged but keeps the model reference", () => {
-	const ref = normalizeQnaModelRef({ provider: "openrouter", id: "glm", thinking: "ultra" });
-	assert.deepEqual(ref, { provider: "openrouter", id: "glm", thinking: null, invalidThinking: true });
-	assert.equal(normalizeQnaModelRef({ provider: "openrouter", id: "glm" })?.invalidThinking, false);
+test("a configured extraction model is used with its thinking level", async () => {
+	const resolved = await resolve(settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "low" }));
+	assert.deepEqual(resolved, { ok: true, model: CHEAP, thinking: "low", notices: [] });
 });
 
-test("modelConfigured separates an absent model key from an invalid one", () => {
-	assert.equal(normalizeQnaSettings({ qna: {} }).modelConfigured, false);
-	assert.equal(normalizeQnaSettings({ qna: { model: null } }).modelConfigured, false);
-	assert.equal(normalizeQnaSettings({ qna: { model: "glm" } }).modelConfigured, true);
-	assert.equal(normalizeQnaSettings({ qna: { model: "glm" } }).model, null);
-});
-
-// ---- 抽取模型解析与回退 ----
-
-test("an unconfigured extraction model silently uses the main model", () => {
-	const resolved = resolve(defaultQnaSettings());
-	assert.equal(resolved.model, MAIN);
-	assert.equal(resolved.thinking, null);
-	assert.equal(resolved.usedFallback, true);
-	assert.equal(resolved.notice, null);
-});
-
-test("a configured extraction model is used with its thinking level", () => {
-	const resolved = resolve(settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "low" }));
-	assert.equal(resolved.model, CHEAP);
-	assert.equal(resolved.thinking, "low");
-	assert.equal(resolved.usedFallback, false);
-	assert.equal(resolved.notice, null);
-});
-
-test("an incomplete or mistyped model config falls back and says so", () => {
+test("an incomplete or mistyped model config falls back and warns", async () => {
 	for (const raw of ["glm", 42, {}, { provider: "openrouter" }, { id: "glm" }, { provider: 1, id: 2 }]) {
-		const resolved = resolve(settingsFor(raw));
+		const resolved = await resolve(settingsFor(raw));
+		assert.equal(resolved.ok, true, JSON.stringify(raw));
+		if (!resolved.ok) continue;
 		assert.equal(resolved.model, MAIN, JSON.stringify(raw));
-		assert.equal(resolved.usedFallback, true, JSON.stringify(raw));
-		assert.match(resolved.notice ?? "", /配置不完整/, JSON.stringify(raw));
-		assert.match(resolved.notice ?? "", new RegExp(MAIN.id));
+		assert.equal(resolved.thinking, undefined, JSON.stringify(raw));
+		assert.equal(resolved.notices.length, 1, JSON.stringify(raw));
+		assert.equal(resolved.notices[0]!.level, "warning");
+		assert.match(resolved.notices[0]!.message, /配置不完整/, JSON.stringify(raw));
+		assert.match(resolved.notices[0]!.message, new RegExp(MAIN.id));
 	}
 });
 
-test("a model missing from the registry falls back and says so", () => {
-	const resolved = resolve(settingsFor({ provider: "openrouter", id: "nope" }), { find: undefined });
+test("a model missing from the registry falls back to main and drops thinking", async () => {
+	const resolved = await resolve(settingsFor({ provider: "openrouter", id: "nope", thinking: "max" }), { find: undefined });
+	assert.equal(resolved.ok, true);
+	if (!resolved.ok) return;
 	assert.equal(resolved.model, MAIN);
-	assert.equal(resolved.usedFallback, true);
-	assert.match(resolved.notice ?? "", /不在可用模型目录里/);
-	assert.match(resolved.notice ?? "", /openrouter\/nope/);
+	assert.equal(resolved.thinking, undefined);
+	assert.equal(resolved.notices.length, 1);
+	assert.equal(resolved.notices[0]!.level, "warning");
+	assert.match(resolved.notices[0]!.message, /不在可用模型目录里/);
+	assert.match(resolved.notices[0]!.message, /openrouter\/nope/);
 });
 
-test("a model without an API key falls back and says so", () => {
-	const resolved = resolve(settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash" }), { hasAuth: false });
+test("a model without configured auth falls back to main and drops thinking", async () => {
+	const resolved = await resolve(settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "max" }), {
+		hasConfiguredAuth: false,
+	});
+	assert.equal(resolved.ok, true);
+	if (!resolved.ok) return;
 	assert.equal(resolved.model, MAIN);
-	assert.equal(resolved.usedFallback, true);
-	assert.match(resolved.notice ?? "", /没有可用的 API key/);
+	assert.equal(resolved.thinking, undefined);
+	assert.equal(resolved.notices.length, 1);
+	assert.equal(resolved.notices[0]!.level, "warning");
+	assert.match(resolved.notices[0]!.message, /没有可用的 API key/);
 });
 
-test("every fallback drops the configured thinking level so the main model keeps its own default", () => {
-	const broken = settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "max" });
-	assert.equal(resolve(broken, { find: undefined }).thinking, null);
-	assert.equal(resolve(broken, { hasAuth: false }).thinking, null);
+test("async auth failure or throw on cheap model falls back to main and drops thinking", async () => {
+	for (const resolveAuth of [
+		async (model: FakeModel) => model === MAIN,
+		async (model: FakeModel) => {
+			if (model === CHEAP) throw new Error("expired oauth");
+			return true;
+		},
+	]) {
+		const resolved = await resolve(settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "high" }), {
+			resolveAuth,
+		});
+		assert.equal(resolved.ok, true);
+		if (!resolved.ok) continue;
+		assert.equal(resolved.model, MAIN);
+		assert.equal(resolved.thinking, undefined);
+		assert.equal(resolved.notices.length, 1);
+		assert.equal(resolved.notices[0]!.level, "warning");
+		assert.match(resolved.notices[0]!.message, /抽取模型 openrouter\/z-ai\/glm-5\.3-flash 取不到 API key/);
+	}
 });
 
-test("an invalid thinking level keeps the cheap model but warns", () => {
-	const resolved = resolve(settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "ultra" }));
+test("an invalid thinking level keeps the cheap model and warns", async () => {
+	const resolved = await resolve(settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "ultra" }));
+	assert.equal(resolved.ok, true);
+	if (!resolved.ok) return;
 	assert.equal(resolved.model, CHEAP);
-	assert.equal(resolved.thinking, null);
-	assert.equal(resolved.usedFallback, false);
-	assert.match(resolved.notice ?? "", /thinking 取值无效/);
+	assert.equal(resolved.thinking, undefined);
+	assert.equal(resolved.notices.length, 1);
+	assert.equal(resolved.notices[0]!.level, "warning");
+	assert.match(resolved.notices[0]!.message, /thinking 取值无效/);
 });
 
-test("resolution never throws for any malformed settings shape", () => {
+test("main model auth failure or throw returns ok: false with an error notice", async () => {
+	for (const resolveAuth of [
+		async () => false,
+		async () => {
+			throw new Error("main auth boom");
+		},
+	]) {
+		const resolved = await resolve(settingsFor({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinking: "ultra" }), {
+			resolveAuth,
+		});
+		assert.equal(resolved.ok, false);
+		if (resolved.ok) continue;
+		assert.equal(resolved.notices.length, 3);
+		assert.equal(resolved.notices[0]!.level, "warning");
+		assert.match(resolved.notices[0]!.message, /thinking 取值无效/);
+		assert.equal(resolved.notices[1]!.level, "warning");
+		assert.match(resolved.notices[1]!.message, /取不到 API key/);
+		assert.equal(resolved.notices[2]!.level, "error");
+		assert.match(resolved.notices[2]!.message, new RegExp(`无法为主模型 ${MAIN.id} 取得 API key`));
+	}
+});
+
+test("resolution never throws for any malformed settings shape", async () => {
 	for (const raw of ["not json", "{", '{"qna":{"model":{"provider":[],"id":{}}}}', '{"qna":123}']) {
-		assert.doesNotThrow(() => resolve(parseQnaSettings(raw)), raw);
+		await resolve(loadQnaSettings(makeAgentDir(raw)));
 	}
 });

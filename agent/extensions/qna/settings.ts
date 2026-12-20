@@ -1,5 +1,6 @@
 /**
- * qna 扩展的配置解析 — 纯逻辑，零 import（连 node 内置模块都不引），读盘留给 index.ts 这层适配器。
+ * qna 扩展的配置加载与抽取模型解析 — 依赖 extension-settings 读取分节，
+ * 将同步查表与异步鉴权回退收归同一深模块。
  *
  * 配置位置: ~/.pi/agent/extensions-settings.json 顶层的 "qna" 键。
  * 抽取模型通过 { provider, id, thinking } 指定。
@@ -8,13 +9,15 @@
  * 配置出问题不能让 /qna 不可用。
  */
 
-export const QNA_SETTINGS_KEY = "qna";
+import { loadExtensionSection } from "../extension-settings/settings.ts";
+
+const QNA_SETTINGS_KEY = "qna";
 
 /** 自动触发默认开启，保持改造前的行为 */
-export const DEFAULT_AUTO_EXTRACT = true;
+const DEFAULT_AUTO_EXTRACT = true;
 
-/** 与 pi-ai 的 ThinkingLevel 对齐；这里重新声明是为了守住零 import */
-export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+/** 与 pi-ai 的 ThinkingLevel 对齐；保持零 pi-ai 运行时依赖 */
+const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type QnaThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 /** extensions-settings.json 里 qna.model 的形状 */
@@ -53,7 +56,7 @@ function normalizeThinking(value: unknown): { thinking: QnaThinkingLevel | null;
  * qna.model 的规范化。provider / id 缺失或类型不对时返回 null（调用方据此回退到主模型）。
  * thinking 非法只是丢掉 thinking，不牵连模型本身 —— 模型引用本身是好的。
  */
-export function normalizeQnaModelRef(value: unknown): QnaModelRef | null {
+function normalizeQnaModelRef(value: unknown): QnaModelRef | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const raw = value as Record<string, unknown>;
 	const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
@@ -75,91 +78,113 @@ export function normalizeQnaSection(section: unknown): QnaSettings {
 	};
 }
 
-/** 从已解析的 extensions-settings.json 对象里取 qna 块；任何形状异常都降级到默认值 */
-export function normalizeQnaSettings(value: unknown): QnaSettings {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return defaultQnaSettings();
-	return normalizeQnaSection((value as Record<string, unknown>)[QNA_SETTINGS_KEY]);
-}
-
 /**
- * extensions-settings.json 文本 -> qna 配置。传 undefined 表示文件读不到。
- * JSON 损坏在这里被吞掉，调用方永远拿到一份可用的配置。
+ * 从 `agentDir/extensions-settings.json` 按需读取 `qna` 分节，
+ * 改完配置无需 `/reload` 即生效。
+ * 顶层 warnings（如 JSON 损坏、读取失败）按 qna 既有策略静默降级为默认值，
+ * 避免自动触发路径频繁弹窗干扰会话。
  */
-export function parseQnaSettings(rawJson: string | undefined): QnaSettings {
-	if (typeof rawJson !== "string" || rawJson.trim() === "") return defaultQnaSettings();
+export function loadQnaSettings(agentDir: string): QnaSettings {
 	try {
-		return normalizeQnaSettings(JSON.parse(rawJson));
+		const { section } = loadExtensionSection(agentDir, QNA_SETTINGS_KEY);
+		return normalizeQnaSection(section);
 	} catch {
+		// 读取失败一律按"未配置"处理，配置问题不该让 /qna 不可用
 		return defaultQnaSettings();
 	}
 }
 
-// ---- 抽取模型的解析与回退 ----
+// ---- 抽取模型的完整解析与回退 ----
 
-export interface ResolvedExtractionModel<TModel> {
-	model: TModel;
-	thinking: QnaThinkingLevel | null;
-	/** true 表示用的是主模型（没配，或配了但用不了） */
-	usedFallback: boolean;
-	/** 需要让用户看见的提示；未配置抽取模型属于正常路径，为 null */
-	notice: string | null;
+export interface ExtractionNotice {
+	message: string;
+	level: "warning" | "error";
 }
 
-export interface ResolveExtractionModelOptions<TModel> {
+export type ExtractionTargetResult<TModel> =
+	| { ok: true; model: TModel; thinking: QnaThinkingLevel | undefined; notices: ExtractionNotice[] }
+	| { ok: false; notices: ExtractionNotice[] };
+
+export interface ResolveExtractionTargetOptions<TModel extends { provider: string; id: string }> {
 	settings: QnaSettings;
-	/** ctx.model —— 任何解析失败的兜底 */
+	/** ctx.model —— 任何解析或鉴权失败的兜底 */
 	mainModel: TModel;
-	/** 主模型 id，仅用于提示文案 */
-	mainModelId: string;
 	/** ctx.modelRegistry.find */
 	find: (provider: string, id: string) => TModel | undefined;
 	/** ctx.modelRegistry.hasConfiguredAuth */
-	hasAuth: (model: TModel) => boolean;
+	hasConfiguredAuth: (model: TModel) => boolean;
+	/** 异步鉴权预检（如检查 getApiKeyAndHeaders().ok），抛错按 false 处理 */
+	resolveAuth: (model: TModel) => Promise<boolean>;
+}
+
+async function safeResolveAuth<TModel>(
+	resolveAuth: (model: TModel) => Promise<boolean>,
+	model: TModel,
+): Promise<boolean> {
+	try {
+		return await resolveAuth(model);
+	} catch {
+		return false;
+	}
 }
 
 /**
- * 决定这次抽取用哪个模型。纯函数：查表和鉴权都由调用方注入。
- *
- * 配置缺失、字段不全、模型不在目录里、拿不到 API key —— 全部回退到主模型，
- * 且除"根本没配"之外都带一条可见提示，不做静默降级。
+ * 选出本次抽取用的模型并完成异步鉴权预检。
+ * 配置缺失、字段不全、模型不在目录里、未配置或无法解析 API key —— 全部回退到主模型，
+ * 且除"根本没配"之外都带一条可见提示；主模型也无法鉴权才返回失败。
  */
-export function resolveExtractionModel<TModel>(
-	options: ResolveExtractionModelOptions<TModel>,
-): ResolvedExtractionModel<TModel> {
-	const { settings, mainModel, mainModelId, find, hasAuth } = options;
-	const fallback = (notice: string | null): ResolvedExtractionModel<TModel> => ({
-		model: mainModel,
-		thinking: null,
-		usedFallback: true,
-		notice,
-	});
-
+export async function resolveExtractionTarget<TModel extends { provider: string; id: string }>(
+	options: ResolveExtractionTargetOptions<TModel>,
+): Promise<ExtractionTargetResult<TModel>> {
+	const { settings, mainModel, find, hasConfiguredAuth, resolveAuth } = options;
+	const notices: ExtractionNotice[] = [];
 	const ref = settings.model;
+
 	if (!ref) {
 		// 区分"没写 model"（默认路径，不打扰用户）和"写了但不合法"（必须提示）。
-		return fallback(settings.modelConfigured ? incompleteNotice(mainModelId) : null);
+		if (settings.modelConfigured) {
+			notices.push({
+				level: "warning",
+				message: `qna.model 配置不完整（需要 provider 和 id 两个非空字符串），本次抽取回退到主模型 ${mainModel.id}`,
+			});
+		}
+	} else {
+		const label = `${ref.provider}/${ref.id}`;
+		const found = find(ref.provider, ref.id);
+		if (!found) {
+			notices.push({
+				level: "warning",
+				message: `qna.model 指定的 ${label} 不在可用模型目录里，本次抽取回退到主模型 ${mainModel.id}`,
+			});
+		} else if (!hasConfiguredAuth(found)) {
+			notices.push({
+				level: "warning",
+				message: `qna.model 指定的 ${label} 没有可用的 API key，本次抽取回退到主模型 ${mainModel.id}`,
+			});
+		} else {
+			if (ref.invalidThinking) {
+				notices.push({
+					level: "warning",
+					message: `qna.model.thinking 取值无效（可选 ${THINKING_LEVELS.join(" / ")}），本次抽取不指定 thinking`,
+				});
+			}
+			// hasConfiguredAuth 只看 provider 级配置，真正取 key 仍可能失败（OAuth 过期等）。
+			if (await safeResolveAuth(resolveAuth, found)) {
+				return { ok: true, model: found, thinking: ref.thinking ?? undefined, notices };
+			}
+			notices.push({
+				level: "warning",
+				message: `抽取模型 ${found.provider}/${found.id} 取不到 API key，本次抽取回退到主模型 ${mainModel.id}`,
+			});
+		}
 	}
 
-	const label = `${ref.provider}/${ref.id}`;
-	const found = find(ref.provider, ref.id);
-	if (!found) return fallback(`qna.model 指定的 ${label} 不在可用模型目录里，本次抽取回退到主模型 ${mainModelId}`);
-	if (!hasAuth(found)) return fallback(`qna.model 指定的 ${label} 没有可用的 API key，本次抽取回退到主模型 ${mainModelId}`);
-
-	return {
-		model: found,
-		thinking: ref.thinking,
-		usedFallback: false,
-		notice: ref.invalidThinking
-			? `qna.model.thinking 取值无效（可选 ${THINKING_LEVELS.join(" / ")}），本次抽取不指定 thinking`
-			: null,
-	};
-}
-
-function incompleteNotice(mainModelId: string): string {
-	return `qna.model 配置不完整（需要 provider 和 id 两个非空字符串），本次抽取回退到主模型 ${mainModelId}`;
-}
-
-/** 抽取模型解析失败但已经拿到 model 对象后才发现取不到 key 时的提示 */
-export function authFallbackNotice(modelLabel: string, mainModelId: string): string {
-	return `抽取模型 ${modelLabel} 取不到 API key，本次抽取回退到主模型 ${mainModelId}`;
+	if (await safeResolveAuth(resolveAuth, mainModel)) {
+		return { ok: true, model: mainModel, thinking: undefined, notices };
+	}
+	notices.push({
+		level: "error",
+		message: `无法为主模型 ${mainModel.id} 取得 API key`,
+	});
+	return { ok: false, notices };
 }

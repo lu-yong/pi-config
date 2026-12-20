@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
-import { askExtractedQuestions, type ExtractedQuestion, type QuestionTakingUI } from "./interaction.ts";
+import type { QItem } from "./extraction.ts";
+import { askExtractedQuestions, type QuestionTakingUI } from "./interaction.ts";
 
 const UP = "\x1b[A";
 const DOWN = "\x1b[B";
@@ -53,7 +54,6 @@ function createDriver() {
 				}
 			}),
 	};
-	// The stub hands the component only the tui/theme members it uses.
 	return { ui: ui as unknown as QuestionTakingUI, sessions };
 }
 
@@ -71,12 +71,8 @@ async function press(session: Session, keys: string[]) {
 	}
 }
 
-async function type(session: Session, text: string) {
-	await press(session, [...text]);
-}
-
 test("两题按顺序作答：导航可见、回答按题序返回、每题只完成一次", async () => {
-	const inputs: ExtractedQuestion[] = [
+	const inputs: QItem[] = [
 		{ question: "用哪个数据库？", options: ["Postgres", "SQLite"] },
 		{ question: "要迁移吗？", options: ["现在迁", "以后再说"] },
 	];
@@ -132,66 +128,6 @@ test("第二题取消同样返回 null，首题作答被丢弃", async () => {
 	assert.equal(second.doneCount, 1);
 });
 
-test("allowOther 进入自定义输入：打字作答，答案为输入文本", async () => {
-	const driver = createDriver();
-	const promise = askExtractedQuestions(driver.ui, [
-		{ question: "版本号？", options: ["1.0", "2.0"], allowOther: true },
-	]);
-
-	const first = await session(driver, 0);
-	await press(first, [DOWN, DOWN, ENTER]);
-
-	const typing = first.render(60);
-	assert.ok(typing.some((line) => line.includes("3. Type something. ✎")));
-	assert.ok(typing.some((line) => line.includes("Your answer:")));
-	assert.equal(first.doneCount, 0);
-
-	await type(first, "3.5.0");
-	await press(first, [ENTER]);
-
-	assert.deepEqual(await promise, [{ question: "版本号？", answer: "3.5.0" }]);
-	assert.equal(first.doneCount, 1);
-});
-
-test("空自定义输入不作答：退回选项列表，随后仍可正常选择", async () => {
-	const driver = createDriver();
-	const promise = askExtractedQuestions(driver.ui, [
-		{ question: "版本号？", options: ["1.0", "2.0"], allowOther: true },
-	]);
-
-	const first = await session(driver, 0);
-	await press(first, [DOWN, DOWN, ENTER]); // 进入自定义输入
-	await press(first, [ENTER]); // 空提交
-
-	assert.equal(first.doneCount, 0);
-	const backToOptions = first.render(60);
-	assert.ok(backToOptions.some((line) => line.includes("↑↓ 导航")));
-	assert.ok(backToOptions.some((line) => line.includes("1. 1.0")));
-
-	await press(first, [UP, UP]); // 光标仍在自定义项，逐项移回首项
-	await press(first, [ENTER]);
-
-	assert.deepEqual(await promise, [{ question: "版本号？", answer: "1.0" }]);
-});
-
-test("输入模式 Esc 只退出输入不取消整题，再按 Esc 才取消", async () => {
-	const driver = createDriver();
-	const promise = askExtractedQuestions(driver.ui, [
-		{ question: "版本号？", options: ["1.0"], allowOther: true },
-	]);
-
-	const first = await session(driver, 0);
-	await press(first, [DOWN, ENTER]); // 进入自定义输入
-	await press(first, [ESC]);
-
-	assert.equal(first.doneCount, 0);
-	assert.ok(first.render(60).some((line) => line.includes("1. 1.0")));
-
-	await press(first, [ESC]);
-	assert.equal(await promise, null);
-	assert.equal(first.doneCount, 1);
-});
-
 test("选项模式下 Tab/左右键是死键，Up 在首项处钳制不回绕", async () => {
 	const driver = createDriver();
 	const promise = askExtractedQuestions(driver.ui, [{ question: "Q?", options: ["A", "B"] }]);
@@ -239,9 +175,40 @@ test("窄终端逐行不超宽，宽度变化后按新宽度重绘", async () =>
 	assert.equal(visibleWidth(wide[0]!), 40);
 	assert.ok(wide.some((line) => line.includes("这是一个相当长的问题文本")));
 
+	// 宽度变化后即使不先调用 invalidate，也应按新宽度重绘
+	const mid = first.render(28);
+	assert.equal(visibleWidth(mid[0]!), 28);
+
 	await press(first, [ENTER]);
 	assert.deepEqual(await promise, [
 		{ question: "这是一个相当长的问题文本，用来检查窄终端下的换行行为", answer: "选项一" },
+	]);
+});
+
+test("带 ANSI 样式时窄终端换行仍不超宽", async () => {
+	let component!: { render(width: number): string[]; handleInput(data: string): void };
+	const ui = {
+		custom: (factory: (tui: unknown, theme: unknown, kb: unknown, done: (value: unknown) => void) => unknown) =>
+			new Promise((resolve) => {
+				component = factory(
+					{ requestRender() {}, terminal: { rows: 24 } },
+					{ fg: (_color: string, text: string) => `\x1b[36m${text}\x1b[39m` },
+					{},
+					resolve,
+				) as typeof component;
+			}),
+	} as unknown as QuestionTakingUI;
+	const promise = askExtractedQuestions(ui, [
+		{ question: "带颜色的长问题文本用来验证 ANSI 安全换行", options: ["很长很长的选项一", "选项二"] },
+	]);
+	await tick();
+	const lines = component.render(16);
+	for (const line of lines) {
+		assert.ok(visibleWidth(line) <= 16, `ANSI line too wide: ${JSON.stringify(line)}`);
+	}
+	component.handleInput(ENTER);
+	assert.deepEqual(await promise, [
+		{ question: "带颜色的长问题文本用来验证 ANSI 安全换行", answer: "很长很长的选项一" },
 	]);
 });
 
