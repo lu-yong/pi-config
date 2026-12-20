@@ -24,10 +24,9 @@
  * surface as the `+N standalone hidden` count.
  */
 
-import type { ExtmgrEnv } from "./env.ts";
-import { persistToggle, type ToggleAction, type ToggleFn, type ToggleTier } from "./persist.ts";
+import { loadSnapshot, type ExtmgrEnv, type LoadedEntry, type SourceInfoLike, type Tier } from "./native.ts";
+import { persistToggle, type ToggleAction, type ToggleFn } from "./toggle.ts";
 import { orderEntries, renderPickerView, type PickerTheme } from "./picker.ts";
-import { loadSnapshot, type LoadedEntry, type SourceInfoLike } from "./snapshot.ts";
 
 /** Host services the session needs: notifications, the interactive mount,
  * the reload primitive, and the project-trust verdict. */
@@ -62,13 +61,13 @@ export interface PickerSessionDeps {
 interface InteractionState {
 	packages: LoadedEntry[];
 	standaloneCount: number;
-	tier: ToggleTier;
+	tier: Tier;
 	/** Cursor by row identity, so refreshes keep the selection without the
 	 * session re-deriving indexes. */
 	selectedId: string | undefined;
 	filterText: string;
 	filterActive: boolean;
-	pending: Map<string, { id: string; tier: ToggleTier; initial: "on" | "off" }>;
+	pending: Map<string, { id: string; tier: Tier; initial: "on" | "off" }>;
 }
 
 export interface PickerComponent {
@@ -78,16 +77,22 @@ export interface PickerComponent {
 	dispose(): void;
 }
 
-interface TuiLike {
+export interface TuiLike {
 	requestRender?: () => void;
 	terminal?: { rows?: number };
 }
 
-interface KeybindingsLike {
+export interface KeybindingsLike {
 	matches(data: string, keybinding: string): boolean;
 }
 
-export class PickerSession {
+export interface PickerSession {
+	open(): Promise<unknown>;
+	component(options?: { tui?: TuiLike; theme?: PickerTheme; keybindings?: KeybindingsLike }): PickerComponent;
+	settle(): Promise<void>;
+}
+
+class PickerSessionImpl implements PickerSession {
 	private readonly deps: PickerSessionDeps & { persist: ToggleFn };
 	private readonly state: InteractionState;
 	private queue: Promise<unknown> = Promise.resolve();
@@ -115,7 +120,7 @@ export class PickerSession {
 	/** Build a session from one initial snapshot read. */
 	static async start(deps: PickerSessionDeps): Promise<PickerSession> {
 		const initial = await loadSnapshot(deps.env, deps.liveSources);
-		return new PickerSession(deps, initial);
+		return new PickerSessionImpl(deps, initial);
 	}
 
 	/** Mount as the focused interactive component via `ctx.ui.custom()`;
@@ -129,7 +134,15 @@ export class PickerSession {
 		}
 		return custom(
 			(tui, theme, keybindings, doneCb) => {
-				if (theme && typeof (theme as PickerTheme).fg === "function") this.theme = theme as PickerTheme;
+				const candidate = theme as Partial<PickerTheme> | null | undefined;
+				if (
+					candidate &&
+					typeof candidate.fg === "function" &&
+					typeof candidate.bg === "function" &&
+					typeof candidate.bold === "function"
+				) {
+					this.theme = candidate as PickerTheme;
+				}
 				this.done = doneCb;
 				return this.component({ tui, theme: this.theme, keybindings });
 			},
@@ -183,7 +196,7 @@ export class PickerSession {
 				pendingCount: this.state.pending.size,
 				hiddenStandaloneCount: this.state.standaloneCount,
 				filterText: this.state.filterText,
-				maxVisible: Math.max(1, (terminalRows ?? 24) - 16),
+				terminalRows,
 			},
 			width,
 			this.theme,
@@ -261,7 +274,7 @@ export class PickerSession {
 		this.queue = this.queue.then(() => this.executeToggle(entryId, tier));
 	}
 
-	private async executeToggle(entryId: string | undefined, tier: ToggleTier): Promise<void> {
+	private async executeToggle(entryId: string | undefined, tier: Tier): Promise<void> {
 		const notify = this.deps.host.ui.notify.bind(this.deps.host.ui);
 		try {
 			// Pre-write read: packageFiles for the plan, and the freshest
@@ -279,14 +292,14 @@ export class PickerSession {
 				return;
 			}
 			const action: ToggleAction = cell === "on" ? "disable" : "enable";
-			const out = await this.deps.persist(
-				this.deps.env,
-				pre.packages,
-				entry,
+			const out = await this.deps.persist({
+				env: this.deps.env,
+				entries: pre.packages,
+				target: entry,
 				action,
-				tier,
-				this.deps.host.isProjectTrusted?.() ?? true,
-			);
+				scope: tier,
+				trusted: this.deps.host.isProjectTrusted?.() ?? true,
+			});
 			if (!out.ok) {
 				notify(out.detail, "warning");
 				return;
@@ -350,5 +363,5 @@ export class PickerSession {
 
 /** Build the /extmgr picker session over real persistence. */
 export async function openPickerSession(deps: PickerSessionDeps): Promise<PickerSession> {
-	return PickerSession.start(deps);
+	return PickerSessionImpl.start(deps);
 }

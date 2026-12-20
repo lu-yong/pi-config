@@ -3,16 +3,19 @@
  * widget-list — rounded border frame, `•Title` + dim subtitle, dim keymap
  * hint, colored on/off markers with dim detail tails, selected row picked
  * out with the theme's selection colors). Rendering is a pure function of a
- * `PickerView` snapshot; all interaction state, its projection onto rows,
- * and the cursor live in picker-session.ts, which builds the view.
+ * `PickerView` snapshot; all interaction state and the cursor live in
+ * picker-session.ts.
  *
- * Sessions feed package extensions only; standalone extensions are out of
- * extmgr's scope (ADR-0002) and surface solely as the dim
- * `+N standalone hidden` count line.
+ * Manages npm package extensions only (ADR-0002); standalone extensions
+ * surface solely as the dim `+N standalone hidden` count line.
  */
 
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import type { LoadedEntry } from "./snapshot.ts";
+import type { LoadedEntry } from "./native.ts";
+
+const DEFAULT_TERMINAL_ROWS = 24;
+/** Vertical chrome rows outside the scrollable list (borders, header, status). */
+const CHROME_ROWS = 16;
 
 /**
  * Color seam for the picker. The runtime `Theme` satisfies this
@@ -30,66 +33,47 @@ const identityTheme: PickerTheme = {
 	bold: (text) => text,
 };
 
-/** Canonical grouped order: package extensions (sorted by source, then
- * relPath) followed by any remaining entries (sorted by name). Sessions
- * pass packages-only lists; standalone entries only reach this seam through
- * direct view tests. */
+/** Canonical order for package extensions: sorted by source, with the
+ * conventional index entry leading its package, then relPath / name. */
 export function orderEntries(entries: LoadedEntry[]): LoadedEntry[] {
-	const packages: LoadedEntry[] = [];
-	const rest: LoadedEntry[] = [];
-	for (const e of entries) {
-		if (e.kind === "package" && e.packageSource) packages.push(e);
-		else rest.push(e);
-	}
-	packages.sort((a, b) => {
+	return [...entries].sort((a, b) => {
 		const sourceOrder = (a.packageSource ?? "").localeCompare(b.packageSource ?? "");
 		if (sourceOrder !== 0) return sourceOrder;
-		// The conventional index entry leads its package; then relPath order.
 		const isIndex = (e: LoadedEntry) => (e.name === "index.ts" || e.name === "index.js" ? 0 : 1);
 		const indexOrder = isIndex(a) - isIndex(b);
-		return indexOrder || (a.relPath ?? "").localeCompare(b.relPath ?? "");
+		if (indexOrder !== 0) return indexOrder;
+		const relOrder = (a.relPath ?? "").localeCompare(b.relPath ?? "");
+		return relOrder || a.name.localeCompare(b.name);
 	});
-	rest.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-	return [...packages, ...rest];
 }
 
-/** Row display name: the plugin's own name instead of the conventional
- * `index.ts`/`index.js` entry filename, so the cursor arrow points straight
- * at the plugin name. Package index entries show the package name (`npm:`
- * prefix stripped); standalone `dir/index.ts` entries show `dir`. Other
- * filenames are already informative and stay as-is. */
-export function displayName(e: LoadedEntry): string {
-	if (e.kind === "package" && e.packageSource) {
-		return e.name === "index.ts" || e.name === "index.js"
-			? e.packageSource.replace(/^npm:/, "")
-			: e.name;
-	}
-	// Standalone: name is the path under extensions/ (or fall back to it via
-	// the canonical id), so `dir/index.ts` collapses to the plugin dir name.
-	const rel = e.id.match(/\/extensions\/(.+)$/)?.[1] ?? e.name;
-	return rel.replace(/\/index\.(ts|js)$/, "") || e.name;
+/** Package row display name: index entries show the package name (`npm:`
+ * prefix stripped); multi-file package rows show `pkg/file`. */
+function rowName(e: LoadedEntry): string {
+	const source = e.packageSource?.replace(/^npm:/, "");
+	if (!source) return e.name;
+	return e.name === "index.ts" || e.name === "index.js" ? source : `${source}/${e.name}`;
 }
 
-/** The complete projection the session renders: ordered+filtered rows, the
- * cursor position within them, and the status facts. Pure data — the
- * session recomputes it on every render, so there is nothing to keep in
- * sync. */
+/** The complete projection the session renders: package rows (sorted here),
+ * cursor position within the ordered list, and status facts. */
 export interface PickerView {
 	rows: LoadedEntry[];
-	/** Index into `rows`; clamped to the list at render time. */
+	/** Index into the ordered `rows`; clamped to the list at render time. */
 	cursorIndex: number;
 	tier: "global" | "project";
 	pendingCount: number;
 	hiddenStandaloneCount: number;
 	/** Shown in the status line whenever non-empty. */
 	filterText: string;
-	/** Maximum list rows before the scroll window kicks in. */
-	maxVisible: number;
+	/** Available terminal height in rows; visible list size is derived here. */
+	terminalRows?: number;
 }
 
 export function renderPickerView(view: PickerView, width: number, theme: PickerTheme = identityTheme): string[] {
 	const t = theme;
 	const inner = Math.max(1, width - 2);
+	const maxVisible = Math.max(1, (view.terminalRows ?? DEFAULT_TERMINAL_ROWS) - CHROME_ROWS);
 	// One framed line: borders outside, content truncated/padded to inner.
 	const line = (content: string) =>
 		t.fg("border", "│") + truncateToWidth(content, inner, "…", true) + t.fg("border", "│");
@@ -105,16 +89,17 @@ export function renderPickerView(view: PickerView, width: number, theme: PickerT
 	lines.push(line(t.fg("success", "•Manage Extensions") + " " + t.fg("dim", "toggle loading per write tier")));
 	lines.push(line(t.fg("dim", "j/k move · enter toggle · tab tier · / filter · a apply · q close")));
 
-	const ordered = view.rows;
-	const packageCount = new Set(ordered.filter((e) => e.kind === "package" && e.packageSource).map((e) => e.packageSource)).size;
-	const counts = `${ordered.length} file(s) in ${packageCount} package(s)` +
+	const ordered = orderEntries(view.rows);
+	const packageCount = new Set(ordered.map((e) => e.packageSource).filter(Boolean)).size;
+	const counts =
+		`${ordered.length} file(s) in ${packageCount} package(s)` +
 		(view.hiddenStandaloneCount > 0 ? ` · +${view.hiddenStandaloneCount} standalone hidden` : "");
 	lines.push(line(t.fg("dim", counts)));
 	lines.push(line(""));
 
 	const cursor = Math.max(0, Math.min(view.cursorIndex, Math.max(0, ordered.length - 1)));
-	const start = Math.max(0, Math.min(cursor - Math.floor(view.maxVisible / 2), ordered.length - view.maxVisible));
-	const end = Math.min(start + view.maxVisible, ordered.length);
+	const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), ordered.length - maxVisible));
+	const end = Math.min(start + maxVisible, ordered.length);
 	for (let i = start; i < end; i++) {
 		lines.push(line(renderRow(ordered[i]!, i === cursor, view.tier, t)));
 	}
@@ -139,15 +124,10 @@ function renderRow(e: LoadedEntry, selected: boolean, tier: "global" | "project"
 	const marker =
 		state === "on" ? t.fg("success", "on ") : state === "off" ? t.fg("dim", "off") : t.fg("dim", "-");
 	const tierState = (v: string) => (v === "unmanaged" ? "-" : v);
-	// Multi-file package rows carry pkg/file in the name; index rows show
-	// the package name. The dim tail then only needs states + live marker.
-	const source = e.kind === "package" && e.packageSource ? e.packageSource.replace(/^npm:/, "") : undefined;
-	const name =
-		source && e.name !== "index.ts" && e.name !== "index.js" ? `${source}/${e.name}` : displayName(e);
 	const parts = [
 		`G:${tierState(e.states.global)} P:${tierState(e.states.project)}`,
 		e.loaded ? "loaded" : "not loaded",
 	];
-	const text = `${marker} ${name} ${t.fg("dim", parts.join(" · "))}`;
+	const text = `${marker} ${rowName(e)} ${t.fg("dim", parts.join(" · "))}`;
 	return selected ? t.bg("selectedBg", t.fg("accent", `› ${text}`)) : `  ${text}`;
 }

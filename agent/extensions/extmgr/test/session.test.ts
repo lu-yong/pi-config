@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openPickerSession, type PickerComponent, type PickerHost } from "../index.ts";
-import { persistToggle, type ToggleFn, type ToggleAction, type ToggleTier } from "../persist.ts";
+import { openPickerSession, type PickerComponent, type PickerHost } from "../picker-session.ts";
+import type { Tier } from "../native.ts";
+import { persistToggle, type ToggleFn, type ToggleAction } from "../toggle.ts";
 
 /**
  * Session seam: the mounted component (`render` + `handleInput`) over a
@@ -76,9 +77,9 @@ describe("picker session (component seam)", () => {
 			writeRel("package.json", JSON.stringify({ name: "probe-b", version: "1.0.0", pi: { extensions: ["ext/probe-b.ts"] } }), otherRoot);
 			writeRel("ext/probe-b.ts", "export default () => {};", otherRoot);
 			const targets: Array<string | undefined> = [];
-			const persist: ToggleFn = async (...args) => {
-				targets.push(args[2].packageSource);
-				const result = await persistToggle(...args);
+			const persist: ToggleFn = async (input) => {
+				targets.push(input.target.packageSource);
+				const result = await persistToggle(input);
 				if (result.ok && targets.length === 1) {
 					// A package update removes the selected extension while the write runs.
 					writeRel("package.json", JSON.stringify({ name: "pi-hashline-edit-pro", version: "2.0.0", pi: { extensions: [] } }), join(agentDir, "npm/node_modules/pi-hashline-edit-pro"));
@@ -141,14 +142,14 @@ describe("picker session (component seam)", () => {
 	});
 
 	it("keeps the write tier captured when Tab lands during an in-flight toggle", async () => {
-		const calls: Array<{ action: ToggleAction; tier: ToggleTier }> = [];
+		const calls: Array<{ action: ToggleAction; tier: Tier }> = [];
 		let release!: () => void;
 		const { host, component } = mountHost();
-		const persist = vi.fn((...args: Parameters<ToggleFn>) => {
-			calls.push({ action: args[3], tier: args[4] });
+		const persist = vi.fn((input: Parameters<ToggleFn>[0]) => {
+			calls.push({ action: input.action, tier: input.scope });
 			return new Promise<void>((resolve) => {
 				release = resolve;
-			}).then(() => persistToggle(...args));
+			}).then(() => persistToggle(input));
 		});
 		const session = await openPickerSession({
 			env: { agentDir, cwd },

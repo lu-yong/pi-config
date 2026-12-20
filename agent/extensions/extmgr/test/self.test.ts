@@ -3,8 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { planToggle } from "../toggle.ts";
-import extmgr, { openPickerSession } from "../index.ts";
-import type { ExtensionEntry } from "../resolve.ts";
+import extmgr from "../index.ts";
+import { openPickerSession } from "../picker-session.ts";
+import type { ExtensionEntry } from "../native.ts";
 
 /** IF-5 `self-disable-unconfirmed`: disabling extmgr itself requires an
  * explicit confirmation naming `pi config` as the recovery path
@@ -76,7 +77,7 @@ describe("self-disable confirmation", () => {
 	});
 
 	it("picker session hides standalone entries (extmgr itself included)", async () => {
-		const env = { agentDir, cwd, selfPath: join(agentDir, "extensions", "guard.ts") };
+		const env = { agentDir, cwd };
 		const notify = vi.fn();
 		const ctx = {
 			mode: "tui",
@@ -101,7 +102,7 @@ describe("self-disable confirmation", () => {
 	});
 
 	it("tool refuses standalone targets — extmgr itself included", async () => {
-		const env = { agentDir, cwd, selfPath: join(agentDir, "extensions", "guard.ts") };
+		const env = { agentDir, cwd };
 		let tool: { execute: (id: string, params: Record<string, unknown>) => Promise<{ details: unknown; content: Array<{ type: string; text: string }> }> } | undefined;
 		const pi = {
 			registerTool: (t: typeof tool) => {

@@ -1,17 +1,24 @@
 /**
- * Pure toggle planning (IF-5): one requested action → either a
- * `SettingsMutation` (a pure transform of one tier's settings document) or an
- * `Unavailable` reason. Owns all "which native settings form encodes this
- * intent" decisions. Never performs I/O.
+ * Unified write path for extmgr: plans one toggle action (`planToggle`, pure
+ * and preserving ADR-0002's self-disable guard contract) and persists the
+ * resulting `SettingsMutation` under an inter-process `proper-lockfile` lock
+ * with atomic temp-file + rename replacement (`persistToggle`).
  */
 
-import type { ExtensionEntry } from "./resolve.ts";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import lockfile from "proper-lockfile";
+import type { ExtmgrEnv, ExtensionEntry, Tier } from "./native.ts";
 
-export type Scope = "global" | "project";
+/** Canonical path of extmgr's own entry file (self-detection). */
+const selfEntryPath = fileURLToPath(new URL("./index.ts", import.meta.url));
+
+export type ToggleAction = "enable" | "disable";
 export type SettingsDoc = Record<string, unknown>;
 
 export interface SettingsMutation {
-	scope: Scope;
+	scope: Tier;
 	/** Pure transform: returns the next document; must not mutate the input. */
 	apply(doc: SettingsDoc): SettingsDoc;
 }
@@ -20,8 +27,8 @@ export type PlanReason = "unavailable-native-limitation" | "untrusted-project" |
 
 export interface PlanInput {
 	entry: ExtensionEntry;
-	action: "enable" | "disable";
-	scope: Scope;
+	action: ToggleAction;
+	scope: Tier;
 	trusted: boolean;
 	isSelf: boolean;
 	selfConfirmed?: boolean;
@@ -33,19 +40,105 @@ export interface PlanInput {
 	packageFiles?: string[];
 	/** Tier roots, for standalone disable patterns (rel under the tier's
 	 * extensions root, absolute elsewhere). */
-	env: { agentDir: string; cwd: string };
+	env: ExtmgrEnv;
 }
 
 export type PlanResult =
 	| { ok: true; mutation: SettingsMutation }
 	| { ok: false; reason: PlanReason; detail: string };
 
+export interface PersistToggleInput {
+	env: ExtmgrEnv;
+	entries: ExtensionEntry[];
+	target: ExtensionEntry;
+	action: ToggleAction;
+	scope: Tier;
+	trusted: boolean;
+	selfConfirmed?: boolean;
+}
+
+export type PersistToggleResult =
+	| { ok: true }
+	| { ok: false; detail: string; reason: PlanReason };
+
+/** The persistence seam the picker session takes, so tests can observe or delay a write. */
+export type ToggleFn = (input: PersistToggleInput) => Promise<PersistToggleResult>;
+
+export class SettingsIoError extends Error {
+	code: "malformed-settings" | "lock-timeout";
+	path: string;
+
+	constructor(code: "malformed-settings" | "lock-timeout", path: string, message: string) {
+		super(message);
+		this.code = code;
+		this.path = path;
+	}
+}
+
+function settingsPath(env: ExtmgrEnv, scope: Tier): string {
+	return scope === "global" ? join(env.agentDir, "settings.json") : join(env.cwd, ".pi", "settings.json");
+}
+
+function parseOrThrow(path: string, raw: string | undefined): SettingsDoc {
+	if (raw === undefined) return {};
+	try {
+		const parsed = JSON.parse(raw);
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as SettingsDoc;
+		throw new Error("not an object");
+	} catch {
+		throw new SettingsIoError("malformed-settings", path, `Settings file is not valid JSON: ${path}`);
+	}
+}
+
+/** Locked read-modify-write with atomic replacement. Uses `mutation.scope` as
+ * the single source of truth for which tier file is written. */
+async function mutateSettings(env: ExtmgrEnv, mutation: SettingsMutation): Promise<SettingsDoc> {
+	const path = settingsPath(env, mutation.scope);
+	const dir = dirname(path);
+	mkdirSync(dir, { recursive: true });
+
+	let release: () => Promise<void>;
+	try {
+		release = await lockfile.lock(path, {
+			realpath: false,
+			retries: { retries: 25, minTimeout: 20, maxTimeout: 100 },
+		});
+	} catch (error) {
+		throw new SettingsIoError(
+			"lock-timeout",
+			path,
+			`Could not acquire the settings lock for ${path}: ${(error as Error).message}`,
+		);
+	}
+
+	let bodyFailed = false;
+	try {
+		let raw: string | undefined;
+		try {
+			raw = readFileSync(path, "utf-8");
+		} catch {
+			raw = undefined; // first write to this tier
+		}
+		const current = parseOrThrow(path, raw);
+		const next = mutation.apply(current);
+
+		const tmp = join(dir, `.${basename(path)}.extmgr-${process.pid}-${Date.now()}.tmp`);
+		writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf-8");
+		renameSync(tmp, path);
+		return next;
+	} catch (error) {
+		bodyFailed = true;
+		throw error;
+	} finally {
+		if (bodyFailed) await release().catch(() => {});
+		else await release();
+	}
+}
+
 /** Disable pattern for a standalone extension file. Files under the owning
  * tier's `extensions/` root use the rel-to-baseDir form (`pi config` parity);
- * files resolved from outside that root (explicit `extensions:` entries
- * pointing elsewhere) use the absolute path — a rel pattern is interpreted
- * against the tier baseDir and silently fails to match them. */
-function standaloneDisablePattern(id: string, scope: Scope, env: { agentDir: string; cwd: string }): string {
+ * files resolved from outside that root use the absolute path. */
+function standaloneDisablePattern(id: string, scope: Tier, env: ExtmgrEnv): string {
 	const roots = scope === "global" ? [`${env.agentDir}/extensions/`] : [`${env.cwd}/.pi/extensions/`];
 	if (roots.some((root) => id.startsWith(root))) {
 		const baseDir = scope === "global" ? env.agentDir : `${env.cwd}/.pi`;
@@ -82,6 +175,7 @@ export function planToggle(input: PlanInput): PlanResult {
 				"This project is not trusted, so project-tier settings cannot be written. Grant project trust first (the trust prompt on next start, or Pi's project-trust flow), then retry.",
 		};
 	}
+
 	if (level === "package") {
 		if (entry.kind !== "package" || !entry.packageSource) {
 			return {
@@ -132,10 +226,38 @@ export function planToggle(input: PlanInput): PlanResult {
 	}
 
 	return {
-	ok: false,
-	reason: "unavailable-native-limitation",
-	detail: `Cannot ${action} this ${entry.kind} extension at the ${scope} tier: the requested control cell is not expressible in native Pi settings.`,
-};
+		ok: false,
+		reason: "unavailable-native-limitation",
+		detail: `Cannot ${action} this ${entry.kind} extension at the ${scope} tier: the requested control cell is not expressible in native Pi settings.`,
+	};
+}
+
+/** Plan and atomically persist a single toggle request. */
+export async function persistToggle(input: PersistToggleInput): Promise<PersistToggleResult> {
+	const { env, entries, target, action, scope, trusted, selfConfirmed } = input;
+	const isPackage = target.kind === "package" && target.packageSource;
+	const pkgFiles = isPackage
+		? entries
+				.filter((e) => e.packageSource === target.packageSource)
+				.map((e) => e.relPath)
+				.filter((p): p is string => Boolean(p))
+		: [];
+	const plan = planToggle({
+		entry: target,
+		action,
+		scope,
+		trusted,
+		isSelf: target.id === selfEntryPath,
+		selfConfirmed,
+		level: isPackage ? "package" : "file",
+		packageFiles: pkgFiles,
+		env,
+	});
+	if (!plan.ok) {
+		return { ok: false, detail: plan.detail, reason: plan.reason };
+	}
+	await mutateSettings(env, plan.mutation);
+	return { ok: true };
 }
 
 function removeExtensionPattern(pattern: string): (doc: SettingsDoc) => SettingsDoc {

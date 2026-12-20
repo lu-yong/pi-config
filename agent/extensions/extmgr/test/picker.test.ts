@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { orderEntries, renderPickerView, type PickerView } from "../picker.ts";
-import type { LoadedEntry } from "../index.ts";
+import type { LoadedEntry } from "../native.ts";
 
-/** Render seam: `renderPickerView(view, width)` — the projection is pure
- * data, so every visual fact is pinned through the view alone (spec
- * scenario: Picker shows merged view; ADR-0003 footer visual language). */
+/** Render seam: `renderPickerView(view, width)` — pure projection over
+ * package rows only (ADR-0002), styled via PickerTheme (ADR-0003). */
 
 const entries: LoadedEntry[] = [
 	{
@@ -19,9 +18,11 @@ const entries: LoadedEntry[] = [
 		loaded: false,
 	},
 	{
-		id: "/work/proj/.pi/extensions/helper.ts",
+		id: "/home/u/.pi/agent/npm/node_modules/pi-helper/extensions/helper.ts",
 		name: "helper.ts",
-		kind: "standalone",
+		kind: "package",
+		packageSource: "npm:pi-helper",
+		relPath: "extensions/helper.ts",
 		tier: "project",
 		states: { global: "unmanaged", project: "on", effective: "on" },
 		loaded: true,
@@ -30,37 +31,40 @@ const entries: LoadedEntry[] = [
 
 function view(rows: LoadedEntry[], overrides: Partial<PickerView> = {}): PickerView {
 	return {
-		rows: orderEntries(rows),
+		rows,
 		cursorIndex: 0,
 		tier: "global",
 		pendingCount: 0,
 		hiddenStandaloneCount: 0,
 		filterText: "",
-		maxVisible: 10,
+		terminalRows: 26,
 		...overrides,
 	};
 }
 
 describe("renderPickerView", () => {
-	it("renders the pi-footer style merged state view", () => {
+	it("renders the pi-footer style merged state view and sorts unsorted rows internally", () => {
+		// Pass unsorted rows (pi-open-tui before pi-helper) directly to verify
+		// renderPickerView owns canonical ordering.
 		const text = renderPickerView(view(entries, { hiddenStandaloneCount: 1 }), 100).join("\n");
 
 		// Framed layout: border box, title row, dim hint, count line.
 		expect(text).toContain("╭──");
 		expect(text).toContain("•Manage Extensions");
 		expect(text).toContain("j/k move");
-		expect(text).toContain("2 file(s) in 1 package(s) · +1 standalone hidden");
+		expect(text).toContain("2 file(s) in 2 package(s) · +1 standalone hidden");
 
-		// Both fed rows render with tier states and loaded detail.
-		expect(text).toContain("tui.ts");
-		expect(text).toContain("pi-open-tui/tui.ts");
-		expect(text).toContain("helper.ts");
+		// Both package rows render in sorted order with tier states and loaded detail.
+		const helperIdx = text.indexOf("pi-helper/helper.ts");
+		const tuiIdx = text.indexOf("pi-open-tui/tui.ts");
+		expect(helperIdx).toBeGreaterThan(-1);
+		expect(tuiIdx).toBeGreaterThan(helperIdx);
 		expect(text).toContain("G:off P:-");
 		expect(text).toContain("G:- P:on");
 
 		// The globally disabled package extension shows its states.
 		const tuiRow = text.split("\n").find((l) => l.includes("tui.ts"))!;
-		expect(tuiRow).toContain("off"); // global off / effective off
+		expect(tuiRow).toContain("off");
 		expect(tuiRow).toContain("not loaded");
 
 		// The loaded entry shows the live marker text.
@@ -71,8 +75,18 @@ describe("renderPickerView", () => {
 		expect(text).toContain("write tier: global");
 	});
 
-	it("renders plugin names instead of index.ts entry files", () => {
-		const idxEntries: LoadedEntry[] = [
+	it("renders package names instead of index.ts entry files and pkg/file for siblings", () => {
+		const pkgEntries: LoadedEntry[] = [
+			{
+				id: "/home/u/.pi/agent/npm/node_modules/pi-open-tui/extensions/tui.ts",
+				name: "tui.ts",
+				kind: "package",
+				packageSource: "npm:pi-open-tui",
+				relPath: "extensions/tui.ts",
+				tier: "global",
+				states: { global: "on", project: "unmanaged", effective: "on" },
+				loaded: false,
+			},
 			{
 				id: "/home/u/.pi/agent/npm/node_modules/pi-open-tui/extensions/index.ts",
 				name: "index.ts",
@@ -83,42 +97,38 @@ describe("renderPickerView", () => {
 				states: { global: "on", project: "unmanaged", effective: "on" },
 				loaded: true,
 			},
-			{
-				id: "/home/u/.pi/agent/extensions/extmgr/index.ts",
-				name: "extmgr/index.ts",
-				kind: "standalone",
-				tier: "global",
-				states: { global: "on", project: "unmanaged", effective: "on" },
-				loaded: false,
-			},
 		];
-		const lines = renderPickerView(view(idxEntries), 100);
+		const lines = renderPickerView(view(pkgEntries), 100);
 
 		// The conventional entry filename never appears.
 		expect(lines.join("\n")).not.toContain("index.ts");
 
-		const pkgRow = lines.find((l) => l.includes("› "))!;
-		expect(pkgRow).toContain("pi-open-tui");
+		// Index entry leads its package and displays the stripped package name.
+		const selectedRow = lines.find((l) => l.includes("› "))!;
+		expect(selectedRow).toContain("pi-open-tui");
+		expect(selectedRow).not.toContain("pi-open-tui/");
 
-		// Standalone dir entries collapse to the plugin dir name.
-		const extRow = lines.find((l) => l.includes("extmgr"))!;
-		expect(extRow).toContain("extmgr");
-		expect(lines.join("\n")).not.toContain("extmgr/index.ts");
+		// Sibling file shows pkg/file.
+		const siblingRow = lines.find((l) => l.includes("tui.ts"))!;
+		expect(siblingRow).toContain("pi-open-tui/tui.ts");
 	});
 
-	it("fits compact rows to narrow terminals and scrolls long lists", () => {
+	it("fits compact rows to narrow terminals and scrolls based on terminalRows", () => {
 		const many: LoadedEntry[] = Array.from({ length: 12 }, (_, i) => ({
 			...entries[1]!,
-			id: `/work/proj/.pi/extensions/extension-${String(i).padStart(2, "0")}.ts`,
-			name: `extension-${String(i).padStart(2, "0")}-with-a-long-name.ts`,
+			id: `/home/u/.pi/agent/npm/node_modules/pkg-${String(i).padStart(2, "0")}/extensions/index.ts`,
+			name: "index.ts",
+			packageSource: `npm:pkg-${String(i).padStart(2, "0")}`,
+			relPath: "extensions/index.ts",
 		}));
-		const lines = renderPickerView(view(many, { maxVisible: 4, cursorIndex: 8 }), 48);
-		const listRows = lines.filter((line) => line.includes("on") || line.includes("extension-"));
+		// terminalRows 20 -> 4 visible rows after 16 chrome rows.
+		const lines = renderPickerView(view(many, { terminalRows: 20, cursorIndex: 8 }), 48);
+		const listRows = lines.filter((line) => line.includes("pkg-"));
 		expect(listRows.every((line) => visibleWidth(line) <= 48)).toBe(true);
 		expect(lines.join("\n")).toContain("Showing 7-10 of 12");
-		expect(lines.some((line) => line.includes("›") && line.includes("extension-08"))).toBe(true);
-		expect(lines.some((line) => line.includes("extension-00"))).toBe(false);
-		expect(renderPickerView(view(many, { maxVisible: 4, cursorIndex: 8 }), 18).every((line) => visibleWidth(line) <= 18)).toBe(true);
+		expect(lines.some((line) => line.includes("›") && line.includes("pkg-08"))).toBe(true);
+		expect(lines.some((line) => line.includes("pkg-00"))).toBe(false);
+		expect(renderPickerView(view(many, { terminalRows: 20, cursorIndex: 8 }), 18).every((line) => visibleWidth(line) <= 18)).toBe(true);
 	});
 
 	it("shows pending, filter, and empty-list facts in the status area", () => {
@@ -138,5 +148,29 @@ describe("renderPickerView", () => {
 			duplicate.id,
 			entries[0]!.id,
 		]);
+	});
+
+	it("applies the injected PickerTheme seam (ADR-0003)", () => {
+		const calls: string[] = [];
+		const theme = {
+			fg: (color: string, text: string) => {
+				calls.push(`fg:${color}`);
+				return `<${color}>${text}</${color}>`;
+			},
+			bg: (color: string, text: string) => {
+				calls.push(`bg:${color}`);
+				return `[${color}]${text}[/${color}]`;
+			},
+			bold: (text: string) => {
+				calls.push("bold");
+				return `**${text}**`;
+			},
+		};
+		const lines = renderPickerView(view(entries, { pendingCount: 1 }), 100, theme);
+		expect(lines.join("\n")).toContain("[selectedBg]");
+		expect(lines.join("\n")).toContain("** Extensions **");
+		for (const token of ["fg:accent", "fg:border", "fg:dim", "fg:success", "fg:warning", "bg:selectedBg", "bold"]) {
+			expect(calls).toContain(token);
+		}
 	});
 });

@@ -167,4 +167,36 @@ describe("manage_extensions mutations", () => {
 		const doc = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
 		expect(doc.packages).toEqual(["npm:pi-hashline-edit-pro"]);
 	});
+
+	it("rejects empty or omitted targets without matching packages", async () => {
+		const tool = makeTool();
+		for (const target of [undefined, "", "   "]) {
+			const result = await tool.execute(
+				"c1",
+				{ action: "disable", target, scope: "global" },
+				undefined,
+				undefined,
+				trustedCtx,
+			);
+			const details = result.details as { result?: { status?: string; detail?: string } };
+			expect(details.result?.status).toBe("error");
+			expect(details.result?.detail).toBe("missing-target");
+		}
+		const doc = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+		expect(doc.packages).toEqual(["npm:pi-hashline-edit-pro"]);
+	});
+
+	it("maps native-limitation plan refusal to unavailable status", async () => {
+		const tool = makeTool();
+		const result = await tool.execute(
+			"c1",
+			{ action: "enable", target: "pi-hashline-edit-pro", scope: "project" },
+			undefined,
+			undefined,
+			trustedCtx,
+		);
+		const details = result.details as { result?: { status?: string; detail?: string } };
+		expect(details.result?.status).toBe("unavailable");
+		expect(details.result?.detail).toMatch(/Cannot enable package/);
+	});
 });

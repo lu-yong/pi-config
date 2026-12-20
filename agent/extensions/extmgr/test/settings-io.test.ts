@@ -1,13 +1,12 @@
 import { beforeEach, afterEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mutateSettings, SettingsIoError } from "../settings-io.ts";
 import lockfile from "proper-lockfile";
-import { planToggle, type SettingsMutation } from "../toggle.ts";
-import type { ExtensionEntry } from "../resolve.ts";
+import type { ExtensionEntry, Tier } from "../native.ts";
+import { persistToggle, SettingsIoError } from "../toggle.ts";
 
-/** IF-6 seam: integration with real temp dirs and the real proper-lockfile. */
+/** Write-path integration tests over real temp dirs and real proper-lockfile. */
 
 let agentDir: string;
 let cwd: string;
@@ -24,14 +23,34 @@ function readGlobalSettings(): Record<string, unknown> {
 	return JSON.parse(readFileSync(globalSettingsPath(), "utf-8"));
 }
 
-function standaloneEntry(name: string, tier: "global" | "project" = "global"): ExtensionEntry {
+function standaloneEntry(name: string, tier: Tier = "global"): ExtensionEntry {
 	const baseDir = tier === "global" ? agentDir : join(cwd, ".pi");
 	return {
 		id: join(baseDir, "extensions", name),
 		name,
 		kind: "standalone",
 		tier,
-		states: { global: tier === "global" ? "on" : "unmanaged", project: tier === "project" ? "on" : "unmanaged", effective: "on" },
+		states: {
+			global: tier === "global" ? "on" : "unmanaged",
+			project: tier === "project" ? "on" : "unmanaged",
+			effective: "on",
+		},
+	};
+}
+
+function packageEntry(source: string, enabled = true): ExtensionEntry {
+	return {
+		id: join(agentDir, "npm/node_modules", source.replace(/^npm:/, "")),
+		name: source.replace(/^npm:/, ""),
+		kind: "package",
+		packageSource: source,
+		relPath: "extensions/index.ts",
+		tier: "global",
+		states: {
+			global: enabled ? "on" : "off",
+			project: "unmanaged",
+			effective: enabled ? "on" : "off",
+		},
 	};
 }
 
@@ -47,7 +66,7 @@ afterEach(() => {
 	rmSync(cwd, { recursive: true, force: true });
 });
 
-describe("mutateSettings", () => {
+describe("persistToggle", () => {
 	it("disable standalone appends -pattern and preserves existing entries", async () => {
 		writeGlobalSettings({
 			theme: "tokyo-night",
@@ -56,17 +75,16 @@ describe("mutateSettings", () => {
 			unknownFutureKey: { nested: [1, 2] },
 		});
 
-		const plan = planToggle({
+		const entry = standaloneEntry("qna.ts");
+		const result = await persistToggle({
 			env: { agentDir, cwd },
-			entry: standaloneEntry("qna.ts"),
+			entries: [entry],
+			target: entry,
 			action: "disable",
 			scope: "global",
 			trusted: true,
-			isSelf: false,
 		});
-		expect(plan.ok).toBe(true);
-
-		await mutateSettings({ agentDir, cwd }, "global", plan.ok ? plan.mutation : undefined!);
+		expect(result.ok).toBe(true);
 
 		const doc = readGlobalSettings();
 		// New pattern appended at the end; pre-existing entries unchanged, in order.
@@ -79,25 +97,16 @@ describe("mutateSettings", () => {
 	it("whole-package disable writes object form", async () => {
 		writeGlobalSettings({ packages: ["npm:other-pkg", "npm:pi-open-tui"] });
 
-		const plan = planToggle({
+		const entry = packageEntry("npm:pi-open-tui", true);
+		const result = await persistToggle({
 			env: { agentDir, cwd },
-			entry: {
-				id: join(agentDir, "npm/node_modules/pi-open-tui"),
-				name: "pi-open-tui",
-				kind: "package",
-				packageSource: "npm:pi-open-tui",
-				tier: "global",
-				states: { global: "on", project: "unmanaged", effective: "on" },
-			},
+			entries: [entry],
+			target: entry,
 			action: "disable",
 			scope: "global",
 			trusted: true,
-			isSelf: false,
-			level: "package",
 		});
-		expect(plan.ok).toBe(true);
-
-		await mutateSettings({ agentDir, cwd }, "global", plan.ok ? plan.mutation : undefined!);
+		expect(result.ok).toBe(true);
 
 		const doc = readGlobalSettings();
 		// Entry converted in place; unrelated package untouched; no skills/prompts
@@ -105,45 +114,37 @@ describe("mutateSettings", () => {
 		expect(doc.packages).toEqual(["npm:other-pkg", { source: "npm:pi-open-tui", extensions: [] }]);
 	});
 
-	it("re-enable restores plain string entry", async () => {
+	it("re-enable restores plain string entry and removes standalone disable pattern", async () => {
 		writeGlobalSettings({
 			packages: ["npm:other-pkg", { source: "npm:pi-open-tui", extensions: [] }],
 			extensions: ["!keep-me.ts", "-extensions/qna.ts"],
 		});
 
-		const packagePlan = planToggle({
+		const pkg = packageEntry("npm:pi-open-tui", false);
+		const pkgResult = await persistToggle({
 			env: { agentDir, cwd },
-			entry: {
-				id: join(agentDir, "npm/node_modules/pi-open-tui"),
-				name: "pi-open-tui",
-				kind: "package",
-				packageSource: "npm:pi-open-tui",
-				tier: "global",
-				states: { global: "off", project: "unmanaged", effective: "off" },
-			},
+			entries: [pkg],
+			target: pkg,
 			action: "enable",
 			scope: "global",
 			trusted: true,
-			isSelf: false,
-			level: "package",
 		});
-		expect(packagePlan.ok).toBe(true);
-		await mutateSettings({ agentDir, cwd }, "global", packagePlan.ok ? packagePlan.mutation : undefined!);
+		expect(pkgResult.ok).toBe(true);
 
 		let doc = readGlobalSettings();
 		expect(doc.packages).toEqual(["npm:other-pkg", "npm:pi-open-tui"]);
 
 		// Standalone re-enable removes the extmgr-authored pattern only.
-		const standalonePlan = planToggle({
+		const standalone = standaloneEntry("qna.ts");
+		const standaloneResult = await persistToggle({
 			env: { agentDir, cwd },
-			entry: standaloneEntry("qna.ts"),
+			entries: [standalone],
+			target: standalone,
 			action: "enable",
 			scope: "global",
 			trusted: true,
-			isSelf: false,
 		});
-		expect(standalonePlan.ok).toBe(true);
-		await mutateSettings({ agentDir, cwd }, "global", standalonePlan.ok ? standalonePlan.mutation : undefined!);
+		expect(standaloneResult.ok).toBe(true);
 
 		doc = readGlobalSettings();
 		expect(doc.extensions).toEqual(["!keep-me.ts"]);
@@ -152,12 +153,11 @@ describe("mutateSettings", () => {
 	it("concurrent writes serialize under lock", async () => {
 		writeGlobalSettings({ theme: "keep", extensions: ["!keep-me.ts"] });
 
-		// (a) An external writer (Pi /settings, second extmgr session) holds the
-		// lock mid-write; our toggle must wait, then apply on top of its change.
+		// (a) An external writer holds the lock mid-write; our toggle must wait,
+		// then apply on top of its change.
 		const release = await lockfile.lock(join(agentDir, "settings.json"), { realpath: false });
 		const externalWrite = (async () => {
 			await new Promise((r) => setTimeout(r, 80));
-			// External change lands while the lock is theirs.
 			const raw = JSON.parse(readFileSync(globalSettingsPath(), "utf-8"));
 			raw.defaultProvider = "someone-else";
 			writeFileSync(globalSettingsPath(), JSON.stringify(raw, null, 2), "utf-8");
@@ -165,29 +165,13 @@ describe("mutateSettings", () => {
 			await release();
 		})();
 
-		const qnaPlan = planToggle({
-			env: { agentDir, cwd },
-			entry: standaloneEntry("qna.ts"),
-			action: "disable",
-			scope: "global",
-			trusted: true,
-			isSelf: false,
-		});
-
-		// (b) A second extmgr write races ours; the lock serializes both.
-		const otherPlan = planToggle({
-			env: { agentDir, cwd },
-			entry: standaloneEntry("other.ts"),
-			action: "disable",
-			scope: "global",
-			trusted: true,
-			isSelf: false,
-		});
+		const qna = standaloneEntry("qna.ts");
+		const other = standaloneEntry("other.ts");
 
 		await Promise.all([
 			externalWrite,
-			mutateSettings({ agentDir, cwd }, "global", (qnaPlan as { ok: true; mutation: SettingsMutation }).mutation),
-			mutateSettings({ agentDir, cwd }, "global", (otherPlan as { ok: true; mutation: SettingsMutation }).mutation),
+			persistToggle({ env: { agentDir, cwd }, entries: [qna], target: qna, action: "disable", scope: "global", trusted: true }),
+			persistToggle({ env: { agentDir, cwd }, entries: [other], target: other, action: "disable", scope: "global", trusted: true }),
 		]);
 
 		const doc = readGlobalSettings();
@@ -195,30 +179,24 @@ describe("mutateSettings", () => {
 		expect(doc.theme).toBe("keep");
 		expect(doc.extensions).toHaveLength(3);
 		expect((doc.extensions as string[])[0]).toBe("!keep-me.ts");
-		expect(new Set((doc.extensions as string[]).slice(1))).toEqual(new Set(["-extensions/qna.ts", "-extensions/other.ts"]));
+		expect(new Set((doc.extensions as string[]).slice(1))).toEqual(
+			new Set(["-extensions/qna.ts", "-extensions/other.ts"]),
+		);
 	});
 
-	for (const raw of ['{ not json', '"just a string"', "[1, 2]"]) {
+	for (const raw of ["{ not json", '"just a string"', "[1, 2]"]) {
 		it(`malformed settings (${raw}) refuse the write and preserve the file byte-for-byte`, async () => {
-			// Broken JSON and valid-JSON-but-not-an-object both abort before any
-			// read-modify-write: the user's bytes stay exactly as they were.
 			writeFileSync(globalSettingsPath(), raw, "utf-8");
 
-			const plan = planToggle({
+			const qna = standaloneEntry("qna.ts");
+			const error: SettingsIoError = await persistToggle({
 				env: { agentDir, cwd },
-				entry: standaloneEntry("qna.ts"),
+				entries: [qna],
+				target: qna,
 				action: "disable",
 				scope: "global",
 				trusted: true,
-				isSelf: false,
-			});
-			expect(plan.ok).toBe(true);
-
-			const error: SettingsIoError = await mutateSettings(
-				{ agentDir, cwd },
-				"global",
-				plan.ok ? plan.mutation : undefined!,
-			).catch((e) => e);
+			}).catch((e) => e);
 
 			expect(error).toBeInstanceOf(SettingsIoError);
 			expect(error.code).toBe("malformed-settings");
@@ -231,25 +209,17 @@ describe("mutateSettings", () => {
 	it("an unacquirable lock times out without touching the file", async () => {
 		writeGlobalSettings({ theme: "keep" });
 
-		// An external holder never releases: mutateSettings exhausts its lock
-		// retries and surfaces lock-timeout instead of writing unlocked.
 		const release = await lockfile.lock(globalSettingsPath(), { realpath: false });
 		try {
-			const plan = planToggle({
+			const qna = standaloneEntry("qna.ts");
+			const error: SettingsIoError = await persistToggle({
 				env: { agentDir, cwd },
-				entry: standaloneEntry("qna.ts"),
+				entries: [qna],
+				target: qna,
 				action: "disable",
 				scope: "global",
 				trusted: true,
-				isSelf: false,
-			});
-			expect(plan.ok).toBe(true);
-
-			const error: SettingsIoError = await mutateSettings(
-				{ agentDir, cwd },
-				"global",
-				plan.ok ? plan.mutation : undefined!,
-			).catch((e) => e);
+			}).catch((e) => e);
 
 			expect(error).toBeInstanceOf(SettingsIoError);
 			expect(error.code).toBe("lock-timeout");
@@ -260,4 +230,35 @@ describe("mutateSettings", () => {
 			await release();
 		}
 	}, 15000);
+
+	it("returns plan refusal without writing on untrusted project, and writes project delta when trusted", async () => {
+		const pkg = packageEntry("npm:pi-open-tui", true);
+		const refused = await persistToggle({
+			env: { agentDir, cwd },
+			entries: [pkg],
+			target: pkg,
+			action: "disable",
+			scope: "project",
+			trusted: false,
+		});
+		expect(refused.ok).toBe(false);
+		if (!refused.ok) {
+			expect(refused.reason).toBe("untrusted-project");
+		}
+		expect(existsSync(join(cwd, ".pi", "settings.json"))).toBe(false);
+
+		const written = await persistToggle({
+			env: { agentDir, cwd },
+			entries: [pkg],
+			target: pkg,
+			action: "disable",
+			scope: "project",
+			trusted: true,
+		});
+		expect(written).toEqual({ ok: true });
+		const projectDoc = JSON.parse(readFileSync(join(cwd, ".pi", "settings.json"), "utf-8"));
+		expect(projectDoc.packages).toEqual([
+			{ source: "npm:pi-open-tui", autoload: false, extensions: ["-extensions/index.ts"] },
+		]);
+	});
 });

@@ -3,8 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { resolveNative } from "../native.ts";
-import type { ExtensionEntry } from "../resolve.ts";
+import { resolveNative, type ExtensionEntry } from "../native.ts";
 
 // Pi's resolver is the oracle. Fixtures live on disk under temp dirs and use
 // no network: a missing source resolves to "skip". Fixture package.json

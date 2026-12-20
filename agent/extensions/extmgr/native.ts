@@ -1,14 +1,7 @@
 /**
- * Native resolution (read path): Pi's own DefaultPackageManager.resolve()
- * is the oracle; this module projects its ResolvedPaths onto extmgr's
- * ExtensionEntry view (tier state matrix + provenance).
- *
- * The hand-written replication of Pi's resolution semantics (pattern
- * precedence, standalone discovery, package replace/delta filters, cross-tier
- * dedupe) lived in resolve.ts before Pi 1.3.0 exported the resolver; keeping
- * it meant re-verifying on every Pi upgrade (commit 378d2d5 fixed one such
- * drift). The inline fixture tables in `test/native-resolution.test.ts` now
- * pin Pi's semantics through the native resolver itself.
+ * Unified read path for extmgr: owns the shared domain types, native
+ * resolution through Pi's DefaultPackageManager.resolve(), live-loaded
+ * annotation, and projection onto extmgr's package-only view (ADR-0002).
  *
  * I/O: settings/manifest/package reads happen inside the native resolver.
  * This module never writes and never installs: the `onMissing` hook returns
@@ -21,7 +14,53 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
-import type { ExtensionEntry, TierState } from "./resolve.ts";
+/** Shared environment injection: where the two settings tiers live. */
+export interface ExtmgrEnv {
+	/** Global agent directory (`~/.pi/agent`). */
+	agentDir: string;
+	/** Current project working directory. */
+	cwd: string;
+}
+
+export type Tier = "global" | "project";
+export type TierState = "on" | "off" | "unmanaged";
+
+export interface ExtensionEntry {
+	/** Canonical absolute posix path. */
+	id: string;
+	/** File basename, or rel-to-`extensions/` path for nested standalone files. */
+	name: string;
+	kind: "package" | "standalone";
+	/** Settings source for package extensions. */
+	packageSource?: string;
+	/** Path relative to the package root (package extensions). */
+	relPath?: string;
+	/** Owning tier. */
+	tier: Tier;
+	states: {
+		global: TierState;
+		project: TierState;
+		effective: "on" | "off";
+	};
+}
+
+export interface SourceInfoLike {
+	path: string;
+	source: string;
+	scope: string;
+	origin: string;
+}
+
+export type LoadedEntry = ExtensionEntry & { loaded: boolean };
+
+export interface Snapshot {
+	/** Package extensions in resolved order (row order is picker.ts's). */
+	packages: LoadedEntry[];
+	/** Standalone extensions are not managed; only their count surfaces. */
+	standaloneCount: number;
+	/** Whether `target` matches any hidden standalone extension (name or source). */
+	matchesStandalone(target: string): boolean;
+}
 
 /** Native PathMetadata (package-manager.d.ts), narrowed to what we map. */
 interface PathMetadataLike {
@@ -38,14 +77,9 @@ interface ResolvedResourceLike {
 	metadata: PathMetadataLike;
 }
 
-export interface NativeEnv {
-	agentDir: string;
-	cwd: string;
-}
-
 /** One native resolve pass. `projectTrusted: false` yields the global-only
  * view (the project tier's settings are ignored entirely). */
-async function resolveView(env: NativeEnv, projectTrusted: boolean): Promise<ResolvedResourceLike[]> {
+async function resolveView(env: ExtmgrEnv, projectTrusted: boolean): Promise<ResolvedResourceLike[]> {
 	const settingsManager = SettingsManager.create(env.cwd, env.agentDir, { projectTrusted });
 	const manager = new DefaultPackageManager({
 		cwd: env.cwd,
@@ -61,11 +95,8 @@ async function resolveView(env: NativeEnv, projectTrusted: boolean): Promise<Res
  * Derive the display name: a standalone file under one of the two tiers'
  * `extensions/` roots shows its path relative to that root (so sibling
  * `index.ts` files stay distinguishable); everything else shows its basename.
- * Computed from the tier roots, not `metadata.baseDir`: explicit
- * `extensions:` settings entries resolve with `source: "local"` metadata that
- * carries no baseDir, and the old name would collapse to `index.ts`.
  */
-function displayName(res: ResolvedResourceLike, env: NativeEnv): string {
+function displayName(res: ResolvedResourceLike, env: ExtmgrEnv): string {
 	if (res.metadata.origin === "top-level") {
 		for (const root of [`${env.agentDir}/extensions`, `${env.cwd}/.pi/extensions`]) {
 			if (res.path.startsWith(`${root}/`)) return res.path.slice(root.length + 1);
@@ -74,20 +105,32 @@ function displayName(res: ResolvedResourceLike, env: NativeEnv): string {
 	return basename(res.path);
 }
 
+/** A live-source provider that throws is uninformative, not fatal. */
+function safeSources(fn: () => SourceInfoLike[]): SourceInfoLike[] {
+	try {
+		return fn();
+	} catch {
+		return [];
+	}
+}
+
+/** Merge live command/tool source metadata into enumerated entries: an
+ * entry is loaded when some live SourceInfo was registered from its
+ * canonical path (runtime ground truth). Pure — inputs are not mutated. */
+export function annotateLoaded(entries: ExtensionEntry[], sources: SourceInfoLike[]): LoadedEntry[] {
+	const livePaths = new Set(sources.map((s) => s.path));
+	return entries.map((e) => ({ ...e, loaded: livePaths.has(e.id) }));
+}
+
 /**
  * Resolve the extension list through Pi's own resolver.
  *
  * Two passes rebuild the per-tier state matrix:
- * - the merged pass (project settings honored) is authoritative: it decides
- *   which rows exist and their effective state; a row whose native scope is
- *   `project` carries the project tier's verdict (package deltas included —
- *   the delta is processed first, so its vote wins `addResource` first-wins);
+ * - the merged pass (project settings honored) is authoritative;
  * - the global-only pass (project settings ignored) supplies the global
- *   tier's own verdict for the same path. Only paths shared between the two
- *   passes — a project delta resolving over the global install — get both
- *   cells; every other row is unmanaged in the tier that never declared it.
+ *   tier's own verdict for the same path.
  */
-export async function resolveNative(env: NativeEnv): Promise<ExtensionEntry[]> {
+export async function resolveNative(env: ExtmgrEnv): Promise<ExtensionEntry[]> {
 	const [merged, globalOnly] = await Promise.all([
 		resolveView(env, true),
 		resolveView(env, false),
@@ -96,7 +139,7 @@ export async function resolveNative(env: NativeEnv): Promise<ExtensionEntry[]> {
 
 	return merged.map((res): ExtensionEntry => {
 		const meta = res.metadata;
-		const tier = meta.scope === "user" ? "global" : "project";
+		const tier: Tier = meta.scope === "user" ? "global" : "project";
 		const globalVote = globalVotes.get(res.path);
 		const global: TierState = globalVote ? (globalVote.enabled ? "on" : "off") : "unmanaged";
 		const project: TierState = tier === "project" ? (res.enabled ? "on" : "off") : "unmanaged";
@@ -116,4 +159,22 @@ export async function resolveNative(env: NativeEnv): Promise<ExtensionEntry[]> {
 			},
 		};
 	});
+}
+
+/** One read pass: resolve both tiers, annotate live loads, split packages
+ * from the hidden standalone count (while keeping standalone matching private). */
+export async function loadSnapshot(env: ExtmgrEnv, liveSources?: () => SourceInfoLike[]): Promise<Snapshot> {
+	const annotated = annotateLoaded(await resolveNative(env), safeSources(liveSources ?? (() => [])));
+	const packages: LoadedEntry[] = [];
+	const standalone: LoadedEntry[] = [];
+	for (const entry of annotated) {
+		if (entry.kind === "package") packages.push(entry);
+		else standalone.push(entry);
+	}
+	return {
+		packages,
+		standaloneCount: standalone.length,
+		matchesStandalone: (target: string) =>
+			target.length > 0 && standalone.some((e) => e.name.includes(target)),
+	};
 }

@@ -1,10 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { annotateLoaded } from "../index.ts";
-import { safeSources } from "../snapshot.ts";
-import type { ExtensionEntry } from "../resolve.ts";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { annotateLoaded, loadSnapshot, type ExtensionEntry } from "../native.ts";
 
-/** IF seam: index.ts live-annotation merge helper. SourceInfo data is a
- * stubbed system boundary (comes from pi.getCommands()/getAllTools()). */
+/** Read-path seam: live-source annotation and resilient loading. */
 
 function entry(id: string): ExtensionEntry {
 	return {
@@ -34,13 +34,40 @@ describe("annotateLoaded", () => {
 	});
 });
 
-describe("safeSources", () => {
-	it("a throwing live-source provider yields no sources, not a failure", () => {
-		expect(safeSources(() => {
+describe("loadSnapshot", () => {
+	let agentDir: string;
+	let cwd: string;
+
+	beforeEach(() => {
+		agentDir = mkdtempSync(join(tmpdir(), "extmgr-snap-agent-"));
+		cwd = mkdtempSync(join(tmpdir(), "extmgr-snap-cwd-"));
+		const pkgRoot = join(agentDir, "npm/node_modules/pkg-a");
+		mkdirSync(join(pkgRoot, "ext"), { recursive: true });
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({ name: "pkg-a", version: "1.0.0", pi: { extensions: ["ext/a.ts"] } }));
+		writeFileSync(join(pkgRoot, "ext/a.ts"), "export default () => {};");
+		writeFileSync(join(agentDir, "extensions/solo.ts"), "export default () => {};");
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pkg-a"] }));
+	});
+
+	afterEach(() => {
+		rmSync(agentDir, { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true });
+	});
+
+	it("a throwing live-source provider yields unannotated rows, not a failure", async () => {
+		const snap = await loadSnapshot({ agentDir, cwd }, () => {
 			throw new Error("pi api is gone");
-		})).toEqual([]);
-		// The passthrough is untouched: sources flow when the provider works.
-		const sources = [{ path: "/x/qna.ts", source: "auto", scope: "user", origin: "top-level" }];
-		expect(safeSources(() => sources)).toBe(sources);
+		});
+		expect(snap.packages).toHaveLength(1);
+		expect(snap.packages[0]?.loaded).toBe(false);
+		expect(snap.standaloneCount).toBe(1);
+	});
+
+	it("matchesStandalone checks hidden standalone names and rejects empty targets", async () => {
+		const snap = await loadSnapshot({ agentDir, cwd });
+		expect(snap.matchesStandalone("solo")).toBe(true);
+		expect(snap.matchesStandalone("missing")).toBe(false);
+		expect(snap.matchesStandalone("")).toBe(false);
 	});
 });

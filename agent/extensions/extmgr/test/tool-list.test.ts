@@ -106,8 +106,8 @@ describe("manage_extensions list", () => {
 		let rows = (result.details as { rows: Array<{ loaded?: boolean }> }).rows;
 		expect(rows[0]?.loaded).toBe(true);
 
-		// pi.getCommands()/getAllTools() themselves throw: the extension's
-		// liveSources wrapper swallows it and the list still renders, unloaded.
+		// pi.getCommands()/getAllTools() themselves throw: loadSnapshot's
+		// safeSources guard swallows it and the list still renders, unloaded.
 		({ pi, tools } = makePi({
 			getCommands: () => {
 				throw new Error("tui is gone");

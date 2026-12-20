@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { planToggle } from "../toggle.ts";
-import type { ExtensionEntry } from "../resolve.ts";
+import type { ExtensionEntry } from "../native.ts";
 
 /** IF-5 seam: pure planning fixtures (spec scenario: Project tier requires
  * trust; Unreachable control cells are surfaced). */
