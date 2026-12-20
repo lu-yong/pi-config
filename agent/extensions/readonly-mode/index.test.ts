@@ -111,7 +111,120 @@ test('Pi adapter honors --readonly on session_start and persists it once', async
   assert.deepEqual(persisted, [['readonly-mode', { readonlyMode: true }]]);
 });
 
-test('Pi adapter restores the switched-to branch state on session_tree', async () => {
+test('Pi adapter honors latest valid branch state and ignores malformed entries', async () => {
+  const events = new Map<string, (...args: any[]) => unknown>();
+  const statuses: Array<string | undefined> = [];
+  const state = (readonlyMode: boolean) => ({
+    type: 'custom',
+    customType: 'readonly-mode',
+    data: { readonlyMode },
+  });
+
+  const pi = {
+    on: (name: string, handler: (...args: any[]) => unknown) => events.set(name, handler),
+    registerCommand: () => undefined,
+    registerShortcut: () => undefined,
+    registerFlag: () => undefined,
+    appendEntry: () => undefined,
+    getFlag: () => false,
+    sendUserMessage: () => undefined,
+  };
+  const ctx = {
+    ui: {
+      setStatus: (_key: string, text: string | undefined) => statuses.push(text),
+      notify: () => undefined,
+    },
+    sessionManager: {
+      getBranch: () => [
+        state(true),
+        { type: 'custom', customType: 'readonly-mode', data: { readonlyMode: 'no' } },
+        state(false),
+        { type: 'custom', customType: 'other', data: { readonlyMode: true } },
+      ],
+    },
+  };
+
+  readonlyMode(pi as never);
+  await events.get('session_start')?.({}, ctx);
+  assert.deepEqual(statuses, [undefined]);
+});
+
+test('--readonly overrides saved false across session_tree until explicitly toggled off', async () => {
+  const events = new Map<string, (...args: any[]) => unknown>();
+  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+  const statuses: Array<string | undefined> = [];
+  const persisted: Array<[string, unknown]> = [];
+  const state = (readonlyMode: boolean) => ({
+    type: 'custom',
+    customType: 'readonly-mode',
+    data: { readonlyMode },
+  });
+
+  const pi = {
+    on: (name: string, handler: (...args: any[]) => unknown) => events.set(name, handler),
+    registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
+      commands.set(name, command),
+    registerShortcut: () => undefined,
+    registerFlag: () => undefined,
+    appendEntry: (customType: string, data: unknown) => persisted.push([customType, data]),
+    getFlag: () => true,
+    sendUserMessage: () => undefined,
+  };
+  const ctx = {
+    isIdle: () => true,
+    ui: {
+      setStatus: (_key: string, text: string | undefined) => statuses.push(text),
+      notify: () => undefined,
+    },
+    sessionManager: { getBranch: () => [state(false)] },
+  };
+
+  readonlyMode(pi as never);
+  await events.get('session_start')?.({}, ctx);
+  await events.get('session_tree')?.({}, ctx);
+  assert.deepEqual(statuses, ['🛡️ readonly', '🛡️ readonly']);
+  assert.deepEqual(persisted, [['readonly-mode', { readonlyMode: true }]]);
+
+  await commands.get('readonly')!.handler('', ctx);
+  await events.get('session_tree')?.({}, ctx);
+  assert.deepEqual(statuses, ['🛡️ readonly', '🛡️ readonly', undefined, undefined]);
+});
+
+test('--readonly with a saved enabled state does not persist again', async () => {
+  const events = new Map<string, (...args: any[]) => unknown>();
+  const statuses: Array<string | undefined> = [];
+  const persisted: Array<[string, unknown]> = [];
+  const state = (readonlyMode: boolean) => ({
+    type: 'custom',
+    customType: 'readonly-mode',
+    data: { readonlyMode },
+  });
+
+  const pi = {
+    on: (name: string, handler: (...args: any[]) => unknown) => events.set(name, handler),
+    registerCommand: () => undefined,
+    registerShortcut: () => undefined,
+    registerFlag: () => undefined,
+    appendEntry: (customType: string, data: unknown) => persisted.push([customType, data]),
+    getFlag: () => true,
+    sendUserMessage: () => undefined,
+  };
+  const ctx = {
+    ui: {
+      setStatus: (_key: string, text: string | undefined) => statuses.push(text),
+      notify: () => undefined,
+    },
+    sessionManager: { getBranch: () => [state(true)] },
+  };
+
+  readonlyMode(pi as never);
+  await events.get('session_start')?.({}, ctx);
+
+  assert.deepEqual(statuses, ['🛡️ readonly']);
+  assert.deepEqual(persisted, []);
+});
+
+test('Pi adapter restores the switched-to branch state on session_tree and clears stale section', async () => {
   const events = new Map<string, (...args: any[]) => unknown>();
   const statuses: Array<string | undefined> = [];
   const state = (readonlyMode: boolean) => ({
@@ -139,12 +252,63 @@ test('Pi adapter restores the switched-to branch state on session_tree', async (
   };
 
   readonlyMode(pi as never);
+  const runBeforeAgentStart = async () => {
+    const event = { systemPromptOptions: { sections: {} as Record<string, string | null> } };
+    await events.get('before_agent_start')!(event, ctx);
+    return event.systemPromptOptions.sections;
+  };
+
   await events.get('session_tree')?.({}, ctx);
   assert.deepEqual(statuses, ['🛡️ readonly']);
+  assert.match((await runBeforeAgentStart())['readonly-mode'] ?? '', /\[READ-ONLY MODE ACTIVE\]/);
 
   branch = [state(false)];
   await events.get('session_tree')?.({}, ctx);
   assert.deepEqual(statuses, ['🛡️ readonly', undefined]);
+  assert.deepEqual(await runBeforeAgentStart(), { 'readonly-mode': null });
+  assert.deepEqual(await runBeforeAgentStart(), {});
+});
+
+test('session_start on disabled branch clears stale section once, fresh session emits nothing', async () => {
+  const state = (readonlyMode: boolean) => ({
+    type: 'custom',
+    customType: 'readonly-mode',
+    data: { readonlyMode },
+  });
+  const makeHarness = (branch: unknown[]) => {
+    const events = new Map<string, (...args: any[]) => unknown>();
+    const pi = {
+      on: (name: string, handler: (...args: any[]) => unknown) => events.set(name, handler),
+      registerCommand: () => undefined,
+      registerShortcut: () => undefined,
+      registerFlag: () => undefined,
+      appendEntry: () => undefined,
+      getFlag: () => false,
+      sendUserMessage: () => undefined,
+    };
+    const ctx = {
+      ui: { setStatus: () => undefined, notify: () => undefined },
+      sessionManager: { getBranch: () => branch },
+    };
+    readonlyMode(pi as never);
+    return {
+      start: () => events.get('session_start')?.({}, ctx),
+      runBeforeAgentStart: async () => {
+        const event = { systemPromptOptions: { sections: {} as Record<string, string | null> } };
+        await events.get('before_agent_start')!(event, ctx);
+        return event.systemPromptOptions.sections;
+      },
+    };
+  };
+
+  const fresh = makeHarness([]);
+  await fresh.start();
+  assert.deepEqual(await fresh.runBeforeAgentStart(), {});
+
+  const restoredDisabled = makeHarness([state(false)]);
+  await restoredDisabled.start();
+  assert.deepEqual(await restoredDisabled.runBeforeAgentStart(), { 'readonly-mode': null });
+  assert.deepEqual(await restoredDisabled.runBeforeAgentStart(), {});
 });
 
 test('Pi adapter applies toggle effects in order', async () => {
@@ -172,6 +336,7 @@ test('Pi adapter applies toggle effects in order', async () => {
 
   readonlyMode(pi as never);
   await commandHandler?.('review this', ctx);
+  await commandHandler?.('ignored', ctx);
 
   assert.deepEqual(calls, [
     ['status', 'readonly-mode', '🛡️ readonly'],
@@ -182,6 +347,9 @@ test('Pi adapter applies toggle effects in order', async () => {
       'info',
     ],
     ['send-user-message', 'review this'],
+    ['status', 'readonly-mode', undefined],
+    ['persist', 'readonly-mode', { readonlyMode: false }],
+    ['notify', 'Read-only mode OFF - full tool access restored', 'info'],
   ]);
 });
 
@@ -216,7 +384,14 @@ test('Pi adapter contributes the readonly section per run and removes it with a 
 
   // Enabled: the instructions land under the extension's section key.
   await commands.get('readonly')!.handler('', ctx);
-  assert.match((await run())['readonly-mode'] ?? '', /\[READ-ONLY MODE ACTIVE\]/);
+  const instructions = (await run())['readonly-mode'] ?? '';
+  assert.match(instructions, /\[READ-ONLY MODE ACTIVE\]/);
+  assert.match(instructions, /Tests and static checks are allowed/);
+  assert.match(instructions, /custom tools are outside this mode's enforcement scope/);
+  for (const toolName of ['replace_match', 'copy', 'move', 'undo_last_change']) {
+    assert.match(instructions, new RegExp(`\\b${toolName}\\b`));
+  }
+  assert.match(instructions, /including nested calls/);
 
   // Disabled again: the same key is overwritten with null (removal patch).
   await commands.get('readonly')!.handler('', ctx);
@@ -226,7 +401,7 @@ test('Pi adapter contributes the readonly section per run and removes it with a 
   assert.deepEqual(await run(), {});
 });
 
-// Keep policy assertions at Pi's real event-dispatch boundary, not just enforcement.handle().
+// Keep policy assertions at Pi's real event-dispatch boundary.
 function createReadonlyRunner() {
   const handlers = new Map<string, Array<(...args: any[]) => unknown>>();
   let toggle: (args: string, ctx: any) => Promise<void>;
@@ -312,9 +487,11 @@ for (const parentToolCallId of [undefined, 'codemode-call']) {
 
 test('legacy readonly-mode-context messages are dropped from request context while disabled', async () => {
   const events = new Map<string, (...args: any[]) => unknown>();
+  const commands = new Map<string, { handler: (args: string, ctx2: unknown) => Promise<void> }>();
   const pi = {
     on: (name: string, handler: (...args: any[]) => unknown) => events.set(name, handler),
-    registerCommand: () => undefined,
+    registerCommand: (name: string, command: { handler: (args: string, ctx2: unknown) => Promise<void> }) =>
+      commands.set(name, command),
     registerShortcut: () => undefined,
     registerFlag: () => undefined,
     appendEntry: () => undefined,
@@ -336,15 +513,6 @@ test('legacy readonly-mode-context messages are dropped from request context whi
   // Enabled: legacy messages ride along untouched (the section carries the
   // current instructions; filtering enabled-session history is not this
   // handler's job).
-  const toggle = events.get('tool_call'); // any handler path; use command instead below
-  void toggle;
-  const commands = new Map<string, { handler: (args: string, ctx2: unknown) => Promise<void> }>();
-  const piToggle = {
-    ...pi,
-    registerCommand: (name: string, command: { handler: (args: string, ctx2: unknown) => Promise<void> }) =>
-      commands.set(name, command),
-  };
-  readonlyMode(piToggle as never);
   await commands.get('readonly')!.handler('', ctx);
   assert.equal(await context([legacy, keep]), undefined);
 });
