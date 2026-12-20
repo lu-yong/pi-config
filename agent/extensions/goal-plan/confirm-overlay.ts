@@ -42,10 +42,24 @@ interface KeybindingsLike {
 	matches(data: string, keybinding: string): boolean;
 }
 
-export interface ConfirmGoalOptions {
+export interface ConfirmField {
+	label: string;
+	value: string;
+}
+
+export interface ConfirmChoice<T extends string = string> {
+	id: T;
+	/** Display label; must be unique across choices so non-TUI `select` fallback maps back unambiguously. */
+	label: string;
+}
+
+export interface ConfirmGoalOptions<T extends string = string> {
+	badge?: string;
 	title: string;
-	body: string;
-	choices: readonly string[];
+	heading?: string;
+	fields: readonly ConfirmField[];
+	warnings?: readonly string[];
+	choices: readonly ConfirmChoice<T>[];
 	signal?: AbortSignal;
 }
 
@@ -63,52 +77,71 @@ const OVERLAY_OPTIONS: OverlayOptions = {
 	margin: 1,
 };
 
-const FIELD_PREFIXES = [
-	"Objective:",
-	"Execution blueprint:",
-	"Success criteria:",
-	"Boundaries:",
-	"Constraints:",
-	"Verification contract:",
-	"If blocked:",
-];
+const sanitizeNewlines = (text: string): string => text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
-const WARNING_PREFIXES = [
-	"pi-goal-x will run this command itself",
-	"Completion contracts are disabled in pi-goal-x",
-];
-
-function styleBodyLine(rawLine: string, theme: ConfirmTheme): string {
-	if (rawLine === "") return "";
-	if (/^=== .+ ===$/.test(rawLine)) {
-		return theme.fg("accent", theme.bold(rawLine));
+function pushWrapped(out: string[], styledLine: string, safeWidth: number): void {
+	if (styledLine === "") {
+		out.push("");
+		return;
 	}
-	for (const prefix of FIELD_PREFIXES) {
-		if (rawLine.startsWith(prefix)) {
-			return theme.fg("accent", theme.bold(prefix)) + rawLine.slice(prefix.length);
-		}
-	}
-	for (const prefix of WARNING_PREFIXES) {
-		if (rawLine.startsWith(prefix)) {
-			return theme.fg("warning", rawLine);
-		}
-	}
-	return rawLine;
+	const wrapped = wrapTextWithAnsi(styledLine, safeWidth);
+	if (wrapped.length === 0) out.push("");
+	else out.push(...wrapped);
 }
 
-function wrapBody(body: string, width: number, theme: ConfirmTheme): string[] {
+function wrapStructuredBody(
+	options: Pick<ConfirmGoalOptions, "heading" | "fields" | "warnings">,
+	width: number,
+	theme: ConfirmTheme,
+): string[] {
 	const safeWidth = Math.max(1, width);
 	const out: string[] = [];
-	for (const rawLine of body.split(/\r?\n/)) {
-		if (rawLine === "") {
-			out.push("");
-			continue;
+
+	if (options.heading) {
+		for (const line of sanitizeNewlines(options.heading).split("\n")) {
+			pushWrapped(out, line === "" ? "" : theme.fg("accent", theme.bold(line)), safeWidth);
 		}
-		const wrapped = wrapTextWithAnsi(styleBodyLine(rawLine, theme), safeWidth);
-		if (wrapped.length === 0) out.push("");
-		else out.push(...wrapped);
 	}
+
+	for (const field of options.fields) {
+		const valueLines = sanitizeNewlines(field.value).split("\n");
+		const label = sanitizeNewlines(field.label).replace(/\n/g, " ");
+		const firstLine = valueLines[0] ?? "";
+		const styledFirst = firstLine === ""
+			? theme.fg("accent", theme.bold(`${label}:`))
+			: `${theme.fg("accent", theme.bold(`${label}:`))} ${firstLine}`;
+		pushWrapped(out, styledFirst, safeWidth);
+		for (let i = 1; i < valueLines.length; i++) {
+			pushWrapped(out, valueLines[i], safeWidth);
+		}
+	}
+
+	for (const warning of options.warnings ?? []) {
+		if (out.length > 0) out.push("");
+		for (const line of sanitizeNewlines(warning).split("\n")) {
+			if (line === "") {
+				out.push("");
+			} else if (/^\s/.test(line)) {
+				pushWrapped(out, line, safeWidth);
+			} else {
+				pushWrapped(out, theme.fg("warning", line), safeWidth);
+			}
+		}
+	}
+
 	return out.length > 0 ? out : [""];
+}
+
+function formatPlainBody(options: Pick<ConfirmGoalOptions, "heading" | "fields" | "warnings">): string {
+	const mainLines = [
+		...(options.heading ? [sanitizeNewlines(options.heading)] : []),
+		...options.fields.map((field) => `${sanitizeNewlines(field.label).replace(/\n/g, " ")}: ${sanitizeNewlines(field.value)}`),
+	];
+	const blocks = mainLines.length > 0 ? [mainLines.join("\n")] : [];
+	for (const warning of options.warnings ?? []) {
+		blocks.push(sanitizeNewlines(warning));
+	}
+	return blocks.join("\n\n");
 }
 
 function asConfirmTheme(theme: unknown): ConfirmTheme {
@@ -124,15 +157,18 @@ function asConfirmTheme(theme: unknown): ConfirmTheme {
 	return identityTheme;
 }
 
-export function createConfirmOverlayComponent(options: {
+export function createConfirmOverlayComponent<T extends string = string>(options: {
+	badge?: string;
 	title: string;
-	body: string;
-	choices: readonly string[];
+	heading?: string;
+	fields: readonly ConfirmField[];
+	warnings?: readonly string[];
+	choices: readonly ConfirmChoice<T>[];
 	tui?: TuiLike;
 	theme?: ConfirmTheme;
 	keybindings?: KeybindingsLike;
 	signal?: AbortSignal;
-	done: (choice: string | undefined) => void;
+	done: (choice: T | undefined) => void;
 }): ConfirmOverlayComponent {
 	const theme = options.theme ?? identityTheme;
 	const choices = [...options.choices];
@@ -143,7 +179,7 @@ export function createConfirmOverlayComponent(options: {
 	let lastTotalLines = 1;
 	let cachedWrap: { width: number; maxBodyHeight: number; lines: string[]; hasScrollbar: boolean } | undefined;
 
-	const finish = (choice: string | undefined) => {
+	const finish = (choice: T | undefined) => {
 		if (closed) return;
 		closed = true;
 		options.signal?.removeEventListener("abort", onAbort);
@@ -184,11 +220,11 @@ export function createConfirmOverlayComponent(options: {
 		if (cachedWrap && cachedWrap.width === contentWidth && cachedWrap.maxBodyHeight === maxBodyHeight) {
 			return cachedWrap;
 		}
-		let lines = wrapBody(options.body, contentWidth, theme);
+		let lines = wrapStructuredBody(options, contentWidth, theme);
 		let hasScrollbar = false;
 		if (lines.length > maxBodyHeight && contentWidth > 4) {
 			hasScrollbar = true;
-			lines = wrapBody(options.body, contentWidth - 2, theme);
+			lines = wrapStructuredBody(options, contentWidth - 2, theme);
 		}
 		cachedWrap = { width: contentWidth, maxBodyHeight, lines, hasScrollbar };
 		return cachedWrap;
@@ -202,7 +238,7 @@ export function createConfirmOverlayComponent(options: {
 		if (outerWidth < 6) {
 			const plain = (text: string) => truncateToWidth(text, outerWidth, "…", true);
 			const bodyBudget = Math.max(1, maxOverlayRows - (1 + choices.length));
-			const wrapped = wrapBody(options.body, outerWidth, theme);
+			const wrapped = wrapStructuredBody(options, outerWidth, theme);
 			const viewportHeight = Math.max(1, Math.min(wrapped.length, bodyBudget));
 			lastTotalLines = wrapped.length;
 			lastViewportHeight = viewportHeight;
@@ -212,7 +248,7 @@ export function createConfirmOverlayComponent(options: {
 			for (let i = 0; i < viewportHeight; i++) out.push(plain(wrapped[scrollTop + i] ?? ""));
 			for (let i = 0; i < choices.length; i++) {
 				const marker = i === selectedIndex ? ">" : " ";
-				out.push(plain(`${marker}${i + 1}.${choices[i]}`));
+				out.push(plain(`${marker}${i + 1}.${choices[i].label}`));
 			}
 			return out;
 		}
@@ -235,7 +271,7 @@ export function createConfirmOverlayComponent(options: {
 
 		const paddedLine = (content: string) => frameLine(" " + truncateToWidth(content, contentWidth, "…", true) + " ");
 
-		const badge = " Confirm Plan Goal ";
+		const badge = options.badge ?? " Confirm Plan Goal ";
 		const badgeDisplay = truncateToWidth(badge, Math.max(1, inner - 2), "…");
 		const topFill = Math.max(0, inner - 2 - visibleWidth(badgeDisplay));
 		const topBorder =
@@ -277,7 +313,7 @@ export function createConfirmOverlayComponent(options: {
 		for (let i = 0; i < choices.length; i++) {
 			const selected = i === selectedIndex;
 			const marker = selected ? "❯" : " ";
-			const label = `${marker} ${i + 1}. ${choices[i]}`;
+			const label = `${marker} ${i + 1}. ${choices[i].label}`;
 			if (selected) {
 				const highlighted = theme.fg("accent", theme.bold(truncateToWidth(label, contentWidth, "…", true)));
 				out.push(frameLine(theme.bg("selectedBg", " " + highlighted + " ")));
@@ -302,7 +338,7 @@ export function createConfirmOverlayComponent(options: {
 		const kb = options.keybindings;
 
 		if (kb?.matches(data, "tui.select.confirm") || matchesKey(data, Key.enter)) {
-			finish(choices[selectedIndex]);
+			finish(choices[selectedIndex]?.id);
 			return;
 		}
 		if (kb?.matches(data, "tui.select.cancel") || matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c")) || data === "q") {
@@ -393,14 +429,20 @@ export function createConfirmOverlayComponent(options: {
  * Show the goal confirmation UI: a scrollable centered overlay in TUI mode,
  * falling back to `ctx.ui.select` in non-TUI modes (such as RPC).
  */
-export async function confirmGoalProposal(ctx: ExtensionContext, options: ConfirmGoalOptions): Promise<string | undefined> {
+export async function confirmGoalProposal<T extends string = string>(
+	ctx: ExtensionContext,
+	options: ConfirmGoalOptions<T>,
+): Promise<T | undefined> {
 	if (options.signal?.aborted) return undefined;
 	if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
-		return ctx.ui.custom<string | undefined>(
+		return ctx.ui.custom<T | undefined>(
 			(tui, theme, keybindings, done) =>
-				createConfirmOverlayComponent({
+				createConfirmOverlayComponent<T>({
+					badge: options.badge,
 					title: options.title,
-					body: options.body,
+					heading: options.heading,
+					fields: options.fields,
+					warnings: options.warnings,
 					choices: options.choices,
 					tui,
 					theme: asConfirmTheme(theme),
@@ -418,8 +460,15 @@ export async function confirmGoalProposal(ctx: ExtensionContext, options: Confir
 			},
 		);
 	}
-	return ctx.ui.select(`${options.title}\n\n${options.body}`, [...options.choices], {
-		signal: options.signal,
-		blockedKind: "permission",
-	});
+	const body = formatPlainBody(options);
+	const prompt = body ? `${options.title}\n\n${body}` : options.title;
+	const selectedLabel = await ctx.ui.select(
+		prompt,
+		options.choices.map((choice) => choice.label),
+		{
+			signal: options.signal,
+			blockedKind: "permission",
+		},
+	);
+	return options.choices.find((choice) => choice.label === selectedLabel)?.id;
 }

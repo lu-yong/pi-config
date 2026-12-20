@@ -21,43 +21,41 @@
  * goal only while the session is idle, through pi-goal-x's host RPC (the same
  * handler as `/goal-direct`).
  *
- * This module is the Pi adapter; plan.ts, prompts.ts and guard.ts hold the
- * logic, ../goal-x-rpc/rpc.ts the pi-goal-x client.
+ * This module is the Pi adapter; plan.ts, guard.ts, settings.ts and
+ * confirm-overlay.ts hold the logic, ../goal-x-rpc/rpc.ts the pi-goal-x client.
  */
 
 import fs from "node:fs";
-import path from "node:path";
 
 import { Type } from "typebox";
 import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, parseSessionEntries, SessionManager } from "@earendil-works/pi-coding-agent";
 
-import { loadExtensionSection } from "../extension-settings/settings.ts";
 import { createGoal, type EventBus, focusedGoalObjective, goalCreationSettings, isGoalXLoaded } from "../goal-x-rpc/rpc.ts";
 import { confirmGoalProposal } from "./confirm-overlay.ts";
-import { gateDraftingToolCall } from "./guard.ts";
+import { draftingToolRules, gateDraftingToolCall } from "./guard.ts";
 import {
-	blueprintReference,
-	buildGoalObjective,
+	approvedPlanMessage,
+	buildGoalContract,
 	createPlan,
 	type ConfirmedPlan,
 	type ConfirmedSettings,
+	draftingSection,
+	draftingStartMessage,
 	type DraftState,
 	type GoalProposal,
+	objectiveMatchesPlan,
 	planPaths,
 	planProblem,
+	planRelativeDir,
 	proposalProblem,
-	realPlanRoot,
 	restoreDraftState,
+	settingsChange,
 	STATE_ENTRY,
-	verifyCommand,
 } from "./plan.ts";
-import { draftingSection, draftingStartMessage } from "./prompts.ts";
 import {
-	formatSessionOverride,
-	GOAL_PLAN_SETTINGS_KEY,
-	type GoalPlanSettings,
+	buildConfirmChoices,
 	isThinkingLevel,
-	normalizeGoalPlanSettings,
+	loadGoalPlanSettings,
 	resolveNewSessionOverride,
 	type SessionModelOverride,
 } from "./settings.ts";
@@ -67,21 +65,10 @@ export const START_GOAL_COMMAND = "plan-start-goal";
 const SECTION_NAME = "goal-plan";
 const STATUS_KEY = "goal-plan";
 const MESSAGE_TYPE = "goal-plan";
-const KEEP_CONTEXT = "Yes, implement in this session";
-const CLEAR_CONTEXT = "Yes, clear context and implement";
-const KEEP_DRAFTING = "Keep drafting";
 
 export interface GoalPlanOptions {
 	/** Override the directory holding `extensions-settings.json` (defaults to Pi's agent dir). */
 	agentDir?: string;
-}
-
-function loadGoalPlanSettings(agentDir: string): GoalPlanSettings {
-	const { section, warnings } = loadExtensionSection(agentDir, GOAL_PLAN_SETTINGS_KEY);
-	const normalized = normalizeGoalPlanSettings(section);
-	return warnings.length > 0
-		? { ...normalized, warnings: [...warnings, ...normalized.warnings] }
-		: normalized;
 }
 
 function currentSessionOverride(ctx: ExtensionContext, pi: ExtensionAPI): SessionModelOverride | undefined {
@@ -128,29 +115,6 @@ async function applySessionOverride(
 	if (override.thinkingLevel && typeof pi.setThinkingLevel === "function") {
 		pi.setThinkingLevel(override.thinkingLevel);
 	}
-}
-
-/**
- * Why the confirmed objective would not do what the user confirmed under the
- * current pi-goal-x settings, or undefined when it still does. A confirmation
- * recorded before settings were kept is checked against the length limit only.
- */
-function settingsChange(
-	confirmedWith: ConfirmedSettings | undefined,
-	current: { objectiveMaxChars?: number; contractsDisabled: boolean },
-	objective: string,
-): string | undefined {
-	if (current.objectiveMaxChars && objective.length > current.objectiveMaxChars) {
-		return `The confirmed goal is ${objective.length} characters, over pi-goal-x's objectiveMaxChars of ${current.objectiveMaxChars}.`;
-	}
-	if (confirmedWith && confirmedWith.contractsDisabled !== current.contractsDisabled) {
-		return `pi-goal-x's disableContracts changed since the goal was confirmed, so its verification contract would behave differently.`;
-	}
-	return undefined;
-}
-
-function approvedPlanMessage(cwd: string, slug: string): string {
-	return `Implement the approved plan in ${path.relative(cwd, planPaths(cwd, slug).design)}.`;
 }
 
 /** Read the destination without opening it for writes. A partial setup can be retried. */
@@ -206,17 +170,20 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 		state = next;
 		showStatus(ctx);
 	};
+	const resetTransient = () => {
+		confirmingRun = false;
+		handoffOnSettle = undefined;
+		handoffInFlight = false;
+		freshSession = undefined;
+		proposing = false;
+	};
 	const restore = (ctx: ExtensionContext, announce = true) => {
 		generation++;
 		shutDown = false;
 		state = restoreDraftState(ctx.sessionManager.getBranch());
 		// The replayed prompt may still carry the section; a stray removal is harmless.
 		sectionActive = true;
-		confirmingRun = false;
-		handoffOnSettle = undefined;
-		handoffInFlight = false;
-		freshSession = undefined;
-		proposing = false;
+		resetTransient();
 		const source = ctx.sessionManager.getSessionFile();
 		if (source && state.phase === "confirmed" && state.handoffSession) {
 			try {
@@ -234,7 +201,6 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 			ctx.ui.notify(`A confirmed plan is waiting to finish its handoff. Run /${START_GOAL_COMMAND} to continue.`, "info");
 		}
 	};
-	const planDir = (ctx: ExtensionContext, slug: string) => path.relative(ctx.cwd, planPaths(ctx.cwd, slug).root);
 
 	pi.registerCommand("plan", {
 		description: "Draft a design in 3 stages, then hand it to pi-goal-x as a goal. With a plan in progress, the text is new input for it.",
@@ -245,13 +211,13 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 				return;
 			}
 			if (state.phase === "confirmed") {
-				ctx.ui.notify(`The confirmed plan ${planDir(ctx, state.slug)} is waiting to finish its handoff. Run /${START_GOAL_COMMAND} first, or /plan-cancel to drop it.`, "warning");
+				ctx.ui.notify(`The confirmed plan ${planRelativeDir(ctx.cwd, state.slug)} is waiting to finish its handoff. Run /${START_GOAL_COMMAND} first, or /plan-cancel to drop it.`, "warning");
 				return;
 			}
 			if (!topic) {
 				ctx.ui.notify(
 					state.phase === "drafting"
-						? `Drafting ${planDir(ctx, state.slug)}. Use /plan <input> to continue it or /plan-cancel to stop.`
+						? `Drafting ${planRelativeDir(ctx.cwd, state.slug)}. Use /plan <input> to continue it or /plan-cancel to stop.`
 						: "Provide a topic: /plan <what to build>",
 					"info",
 				);
@@ -284,7 +250,7 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 				ctx.ui.notify("Wait for the current run to settle before /plan-cancel.", "warning");
 				return;
 			}
-			const where = planDir(ctx, state.slug);
+			const where = planRelativeDir(ctx.cwd, state.slug);
 			setState({ phase: "idle" }, ctx);
 			ctx.ui.notify(`Plan stopped. The files stay in ${where}/.`, "info");
 		},
@@ -317,7 +283,7 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 					return;
 				}
 				const kickoff = approvedPlanMessage(ctx.cwd, confirmed.slug);
-				const options: NonNullable<Parameters<ExtensionCommandContext["switchSession"]>[1]> = {
+				const switchOptions: NonNullable<Parameters<ExtensionCommandContext["switchSession"]>[1]> = {
 					withSession: async (replacement) => {
 						await replacement.sendUserMessage(`/${START_GOAL_COMMAND}${force ? " force" : ""}`, { expandPromptTemplates: true });
 					},
@@ -333,9 +299,9 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 					const resumeSaved = saved === "pending" && handoffSession;
 					if (!resumeSaved) freshSession = reservation;
 					const result = resumeSaved
-						? await ctx.switchSession(resumeSaved, options)
+						? await ctx.switchSession(resumeSaved, switchOptions)
 						: await ctx.newSession({
-							...options,
+							...switchOptions,
 							parentSession,
 							setup: async (session) => {
 								if (!reservation.destination || reservation.destination !== session.getSessionFile()) {
@@ -355,7 +321,6 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 				}
 				return;
 			}
-			const marker = blueprintReference(ctx.cwd, confirmed.slug);
 			const sessionId = ctx.sessionManager.getSessionId();
 			const existing = await focusedGoalObjective(events, sessionId);
 			if (mine !== generation) return;
@@ -363,7 +328,7 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 				ctx.ui.notify(`Could not create the goal: pi-goal-x did not answer whether the plan's goal already exists. Run /${START_GOAL_COMMAND} to retry.`, "warning");
 				return;
 			}
-			if (existing.objective?.split("\n").some((line) => line.startsWith(`${marker} `))) {
+			if (objectiveMatchesPlan(existing.objective, ctx.cwd, confirmed.slug)) {
 				setState({ phase: "idle" }, ctx);
 				ctx.ui.notify("The goal for this plan already exists and is focused.", "info");
 				return;
@@ -446,79 +411,73 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 		}),
 		async execute(_toolCallId, params: GoalProposal, signal, _onUpdate, ctx) {
 			const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true, details: undefined });
-			if (state.phase !== "drafting") return fail("No plan is being drafted. Start one with /plan <topic>.");
+			if (shutDown || state.phase !== "drafting") return fail("No plan is being drafted. Start one with /plan <topic>.");
 			if (proposing) return fail(`Another ${PROPOSE_TOOL} is already waiting for the user. Propose once.`);
-			const problem = proposalProblem(params) ?? planProblem(planPaths(ctx.cwd, state.slug), ctx.cwd);
+			const slug = state.slug;
+			const topic = state.topic;
+			const problem = proposalProblem(params) ?? planProblem(planPaths(ctx.cwd, slug), ctx.cwd);
 			if (problem) return fail(`${PROPOSE_TOOL} rejected: ${problem}`);
 			if (!ctx.hasUI) return fail(`${PROPOSE_TOOL} needs an interactive session to ask for confirmation.`);
 			if (!goalXLoaded()) return fail(`${PROPOSE_TOOL} rejected: pi-goal-x is not loaded, so no goal can be created. Tell the user to install it (pi install npm:pi-goal-x) and /reload, then propose again.`);
-			const settings = await goalCreationSettings(events, ctx.sessionManager.getSessionId());
-			if (!settings.ok) return fail(`${PROPOSE_TOOL} could not read pi-goal-x's settings (no answer). Try again.`);
-			const objective = buildGoalObjective(params, ctx.cwd, state.slug, settings.contractsDisabled);
-			if (settings.objectiveMaxChars && objective.length > settings.objectiveMaxChars) {
-				return fail(`${PROPOSE_TOOL} rejected: the goal is ${objective.length} characters and pi-goal-x's objectiveMaxChars is ${settings.objectiveMaxChars}. Shorten the contract fields; the plan files keep the detail.`);
-			}
-			const command = verifyCommand(params);
-			const commandNote = !command
-				? ""
-				: settings.contractsDisabled
-					? `\n\nCompletion contracts are disabled in pi-goal-x (disableContracts): the verification contract is left out and this command will not run:\n  ${command}`
-					: `\n\npi-goal-x will run this command itself before the completion audit:\n  ${command}`;
-			const canClearContext = ctx.sessionManager.getSessionFile() !== undefined;
-			const planSettings = loadGoalPlanSettings(settingsDir());
-			for (const warning of planSettings.warnings) ctx.ui.notify(warning, "warning");
-			const preset = planSettings.newSessionPreset;
-			const clearPresetChoice = preset ? `${CLEAR_CONTEXT} (${formatSessionOverride(preset)})` : undefined;
-			const clearCurrentChoice = preset ? `${CLEAR_CONTEXT} (follow current session)` : CLEAR_CONTEXT;
-			const clearChoices = !canClearContext
-				? []
-				: clearPresetChoice
-					? planSettings.newSessionMode === "current"
-						? [clearCurrentChoice, clearPresetChoice]
-						: [clearPresetChoice, clearCurrentChoice]
-					: [CLEAR_CONTEXT];
-			const choices = [KEEP_CONTEXT, ...clearChoices, KEEP_DRAFTING];
+			const mine = generation;
 			proposing = true;
-			let choice: string | undefined;
 			try {
-				choice = await confirmGoalProposal(ctx, {
+				const settings = await goalCreationSettings(events, ctx.sessionManager.getSessionId());
+				if (mine !== generation || shutDown || state.phase !== "drafting") {
+					return fail("The plan changed while waiting for confirmation; nothing was created.");
+				}
+				if (signal?.aborted) {
+					return fail("The run was cancelled while waiting for confirmation; the plan is still being drafted.");
+				}
+				if (!settings.ok) return fail(`${PROPOSE_TOOL} could not read pi-goal-x's settings (no answer). Try again.`);
+				const contract = buildGoalContract(params, ctx.cwd, slug, settings.contractsDisabled);
+				if (settings.objectiveMaxChars && contract.objective.length > settings.objectiveMaxChars) {
+					return fail(`${PROPOSE_TOOL} rejected: the goal is ${contract.objective.length} characters and pi-goal-x's objectiveMaxChars is ${settings.objectiveMaxChars}. Shorten the contract fields; the plan files keep the detail.`);
+				}
+				const canClearContext = ctx.sessionManager.getSessionFile() !== undefined;
+				const planSettings = loadGoalPlanSettings(settingsDir());
+				for (const warning of planSettings.warnings) ctx.ui.notify(warning, "warning");
+				const choices = buildConfirmChoices(planSettings, canClearContext);
+				const choice = await confirmGoalProposal(ctx, {
 					title: "Create this goal and start implementing it?",
-					body: `${objective}${commandNote}`,
+					heading: contract.heading,
+					fields: contract.fields,
+					warnings: contract.warnings,
 					choices,
 					signal,
 				});
-			} finally {
-				proposing = false;
-			}
-			if (signal?.aborted) return fail("The run was cancelled while waiting for confirmation; the plan is still being drafted.");
-			if (state.phase !== "drafting") return fail("The plan changed while waiting for confirmation; nothing was created.");
-			const choseClearPreset = canClearContext && clearPresetChoice !== undefined && choice === clearPresetChoice;
-			const choseClearCurrent = canClearContext && choice === clearCurrentChoice;
-			const choseClear = choseClearPreset || choseClearCurrent;
-			if (choice !== KEEP_CONTEXT && !choseClear) {
-				return {
-					content: [{ type: "text" as const, text: "The user did not confirm the goal. Keep drafting: ask what to change, update the plan, then propose again." }],
-					details: { confirmed: false },
+				if (mine !== generation || shutDown || state.phase !== "drafting") {
+					return fail("The plan changed while waiting for confirmation; nothing was created.");
+				}
+				if (signal?.aborted) return fail("The run was cancelled while waiting for confirmation; the plan is still being drafted.");
+				if (choice !== "keep-context" && choice !== "clear-preset" && choice !== "clear-current") {
+					return {
+						content: [{ type: "text" as const, text: "The user did not confirm the goal. Keep drafting: ask what to change, update the plan, then propose again." }],
+						details: { confirmed: false },
+					};
+				}
+				const choseClear = choice === "clear-preset" || choice === "clear-current";
+				const confirmedWith: ConfirmedSettings = {
+					contractsDisabled: settings.contractsDisabled,
+					...(settings.objectiveMaxChars ? { objectiveMaxChars: settings.objectiveMaxChars } : {}),
 				};
+				const newSessionOverride = choseClear
+					? resolveNewSessionOverride(choice === "clear-preset" ? planSettings.newSessionPreset : undefined, currentSessionOverride(ctx, pi))
+					: undefined;
+				setState({
+					phase: "confirmed", slug, topic, objective: contract.objective, confirmedWith,
+					...(choseClear ? { clearContext: true } : {}),
+					...(newSessionOverride ? { newSessionOverride } : {}),
+				}, ctx);
+				confirmingRun = true;
+				return {
+					content: [{ type: "text" as const, text: "Confirmed. Plan drafting has ended; the goal is created when this response ends. Stop here without further tool calls." }],
+					details: { confirmed: true, objective: contract.objective },
+					terminate: true,
+				};
+			} finally {
+				if (mine === generation) proposing = false;
 			}
-			const confirmedWith: ConfirmedSettings = {
-				contractsDisabled: settings.contractsDisabled,
-				...(settings.objectiveMaxChars ? { objectiveMaxChars: settings.objectiveMaxChars } : {}),
-			};
-			const newSessionOverride = choseClear
-				? resolveNewSessionOverride(choseClearPreset ? preset : undefined, currentSessionOverride(ctx, pi))
-				: undefined;
-			setState({
-				phase: "confirmed", slug: state.slug, topic: state.topic, objective, confirmedWith,
-				...(choseClear ? { clearContext: true } : {}),
-				...(newSessionOverride ? { newSessionOverride } : {}),
-			}, ctx);
-			confirmingRun = true;
-			return {
-				content: [{ type: "text" as const, text: "Confirmed. Plan drafting has ended; the goal is created when this response ends. Stop here without further tool calls." }],
-				details: { confirmed: true, objective },
-				terminate: true,
-			};
 		},
 	});
 
@@ -528,9 +487,8 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 		}
 		if (state.phase !== "drafting") return undefined;
 		return gateDraftingToolCall({
-			realPlanRoot: realPlanRoot(ctx.cwd, state.slug),
-			planDir: planDir(ctx, state.slug),
 			cwd: ctx.cwd,
+			slug: state.slug,
 			toolName: event.toolName,
 			input: event.input,
 		});
@@ -548,7 +506,7 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 	pi.on("before_agent_start", async (event, ctx) => {
 		const sections: Record<string, string | null> = event.systemPromptOptions.sections;
 		if (state.phase === "drafting") {
-			sections[SECTION_NAME] = draftingSection(ctx.cwd, state.slug);
+			sections[SECTION_NAME] = draftingSection(ctx.cwd, state.slug, draftingToolRules(ctx.cwd, state.slug));
 			sectionActive = true;
 		} else if (sectionActive) {
 			sections[SECTION_NAME] = null;
@@ -579,10 +537,6 @@ export default function goalPlan(pi: ExtensionAPI, options: GoalPlanOptions = {}
 		}
 		generation++;
 		shutDown = true;
-		confirmingRun = false;
-		handoffOnSettle = undefined;
-		handoffInFlight = false;
-		freshSession = undefined;
-		proposing = false;
+		resetTransient();
 	});
 }

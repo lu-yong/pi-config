@@ -75,11 +75,27 @@ function harness(initial: HarnessOptions = {}) {
 	let aborts = 0;
 	/** Resolves the confirmation dialog when set; otherwise it answers at once. */
 	let confirmGate: Promise<void> | undefined;
+	/** Delays the settings RPC reply when set; otherwise it answers at once. */
+	let settingsGate: Promise<void> | undefined;
 	events.on(GOAL_RPC_REQUEST, (request: any) => {
 		rpc.push(request);
 		if (goalX === "absent") return;
 		if (goalX === "silent" && request.method !== "settings" && !(snapshotsOnly && request.method === "snapshot")) return;
 		if (request.method === "settings" && options.objectiveMaxChars === -1) return;
+		if (request.method === "settings" && settingsGate) {
+			const gate = settingsGate;
+			const req = request;
+			void gate.then(() => {
+				if (goalX === "absent" || options.objectiveMaxChars === -1) return;
+				events.emit(`${GOAL_RPC_REPLY_PREFIX}${req.requestId}`, {
+					v: 1,
+					requestId: req.requestId,
+					ok: true,
+					data: { effective: { objectiveMaxChars: options.objectiveMaxChars ?? 0, disableContracts: options.disableContracts ?? false } },
+				});
+			});
+			return;
+		}
 		let reply: object;
 		if (request.method === "settings") reply = { ok: true, data: { effective: { objectiveMaxChars: options.objectiveMaxChars ?? 0, disableContracts: options.disableContracts ?? false } } };
 		else if (request.method === "snapshot") {
@@ -233,6 +249,11 @@ function harness(initial: HarnessOptions = {}) {
 			let release!: () => void;
 			confirmGate = new Promise((resolve) => { release = resolve; });
 			return () => { confirmGate = undefined; release(); };
+		},
+		holdSettings: () => {
+			let release!: () => void;
+			settingsGate = new Promise((resolve) => { release = resolve; });
+			return () => { settingsGate = undefined; release(); };
 		},
 		aborts: () => aborts,
 		setSettings: (next: { objectiveMaxChars?: number; disableContracts?: boolean }) => Object.assign(options, next),
@@ -794,13 +815,11 @@ test("new-session preset offers preset and current choices and applies model + t
 		path.join(h.cwd, "extensions-settings.json"),
 		JSON.stringify({
 			"goal-plan": {
-				newSession: {
-					mode: "preset",
-					model: {
-						provider: "magpie",
-						id: "desktop/group/glm-flash",
-						thinking: "high",
-					},
+				mode: "preset",
+				model: {
+					provider: "magpie",
+					id: "desktop/group/glm-flash",
+					thinking: "high",
 				},
 			},
 		}),
@@ -835,11 +854,11 @@ test("choosing follow-current-session carries the drafting session model and thi
 		path.join(h.cwd, "extensions-settings.json"),
 		JSON.stringify({
 			"goal-plan": {
-				newSession: {
-					mode: "current",
+				mode: "current",
+				model: {
 					provider: "magpie",
-					model: "desktop/group/glm-flash",
-					thinkingLevel: "high",
+					id: "desktop/group/glm-flash",
+					thinking: "high",
 				},
 			},
 		}),
@@ -868,9 +887,11 @@ test("unavailable preset model warns without blocking goal creation", async () =
 		path.join(h.cwd, "extensions-settings.json"),
 		JSON.stringify({
 			"goal-plan": {
-				provider: "magpie",
-				model: "missing-model",
-				thinking_level: "xhigh",
+				model: {
+					provider: "magpie",
+					id: "missing-model",
+					thinking: "xhigh",
+				},
 			},
 		}),
 	);
@@ -892,7 +913,11 @@ test("setModel auth failure or throw warns without aborting thinkingLevel or goa
 		path.join(h.cwd, "extensions-settings.json"),
 		JSON.stringify({
 			"goal-plan": {
-				newSession: { provider: "magpie", model: "broken-oauth", thinkingLevel: "high" },
+				model: {
+					provider: "magpie",
+					id: "broken-oauth",
+					thinking: "high",
+				},
 			},
 		}),
 	);
@@ -913,7 +938,15 @@ test("choosing implement-in-this-session ignores new-session preset and skips mo
 	});
 	fs.writeFileSync(
 		path.join(h.cwd, "extensions-settings.json"),
-		JSON.stringify({ "goal-plan": { newSession: { provider: "magpie", model: "glm-flash", thinkingLevel: "high" } } }),
+		JSON.stringify({
+			"goal-plan": {
+				model: {
+					provider: "magpie",
+					id: "glm-flash",
+					thinking: "high",
+				},
+			},
+		}),
 	);
 	await readyToPropose(h);
 	await h.propose(contract);
@@ -950,4 +983,95 @@ test("session_shutdown during pending setModel stops thinkingLevel and warning w
 	await pending;
 	assert.deepEqual(h.thinkingChanges, [], "must not set thinking level after session shutdown");
 	assert.deepEqual(h.notices.slice(noticesBefore), [], "must not emit warning after session shutdown");
+});
+
+test("concurrent propose_plan_goal while settings RPC is pending is rejected immediately", async () => {
+	const h = harness();
+	await readyToPropose(h);
+	const release = h.holdSettings();
+	const first = h.propose(contract);
+	const second = await h.propose(contract);
+	assert.equal(second.isError, true);
+	assert.match(second.content[0].text, /already waiting for the user/);
+	release();
+	const firstResult = await first;
+	assert.equal(firstResult.terminate, true);
+});
+
+test("session_shutdown while settings RPC is pending prevents confirmation dialog from opening", async () => {
+	const h = harness();
+	await readyToPropose(h);
+	const release = h.holdSettings();
+	const pending = h.propose(contract);
+	await new Promise((resolve) => setImmediate(resolve));
+	await h.event("session_shutdown", { reason: "new" });
+	release();
+	const result = await pending;
+	assert.equal(result.isError, true);
+	assert.match(result.content[0].text, /plan changed while waiting/);
+	assert.equal(h.confirms.length, 0);
+	assert.equal(h.latestState().phase, "drafting");
+});
+
+test("switching to another drafting session while confirmation is open does not confirm the new plan", async () => {
+	const h = harness();
+	await readyToPropose(h);
+	const release = h.holdConfirmation();
+	const pending = h.propose(contract);
+	await new Promise((resolve) => setImmediate(resolve));
+	// Switch to a branch that is also in drafting phase with a different slug.
+	h.branch.push({ type: "custom", customType: STATE_ENTRY, data: { phase: "drafting", slug: "20260402-000000-other", topic: "other" } });
+	await h.event("session_tree");
+	release();
+	const result = await pending;
+	assert.equal(result.isError, true);
+	assert.match(result.content[0].text, /plan changed while waiting/);
+	assert.deepEqual(h.latestState(), { phase: "drafting", slug: "20260402-000000-other", topic: "other" });
+});
+
+test("aborting during pending settings RPC skips settings warnings and confirmation dialog", async () => {
+	const h = harness();
+	fs.writeFileSync(path.join(h.cwd, "extensions-settings.json"), "{not-json");
+	await readyToPropose(h);
+	const release = h.holdSettings();
+	const controller = new AbortController();
+	const noticesBefore = h.notices.length;
+	const pending = h.propose(contract, controller.signal);
+	await new Promise((resolve) => setImmediate(resolve));
+	controller.abort();
+	release();
+	const result = await pending;
+	assert.equal(result.isError, true);
+	assert.match(result.content[0].text, /run was cancelled/);
+	assert.equal(h.confirms.length, 0);
+	assert.deepEqual(h.notices.slice(noticesBefore), []);
+});
+
+test("a new drafting session can propose while an old session's confirmation is still pending", async () => {
+	const h = harness();
+	await readyToPropose(h);
+	const releaseOld = h.holdConfirmation();
+	const oldProposal = h.propose(contract);
+	await new Promise((resolve) => setImmediate(resolve));
+
+	// Switch to a new drafting branch before old confirmation resolves.
+	h.branch.push({ type: "custom", customType: STATE_ENTRY, data: { phase: "drafting", slug: "20260402-000001-fresh", topic: "fresh" } });
+	fs.mkdirSync(path.join(h.cwd, ".pi", "plans", "20260402-000001-fresh"), { recursive: true });
+	writeFinishedPlan(h.cwd, "20260402-000001-fresh");
+	await h.event("session_tree");
+
+	// Clear confirm gate for the new proposal and propose immediately.
+	const releaseNew = h.holdConfirmation();
+	const newProposal = h.propose(contract);
+	await new Promise((resolve) => setImmediate(resolve));
+	releaseNew();
+	const newResult = await newProposal;
+	assert.equal(newResult.terminate, true);
+
+	releaseOld();
+	const oldResult = await oldProposal;
+	assert.equal(oldResult.isError, true);
+	assert.match(oldResult.content[0].text, /plan changed while waiting/);
+	assert.equal(h.latestState().phase, "confirmed");
+	assert.equal(h.latestState().slug, "20260402-000001-fresh");
 });

@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, test } from "node:test";
 
 import { DRAFTING_COMMANDS, FILE_MUTATION_TOOLS } from "../command-policy/policy.ts";
-import { DRAFTING_TOOLS, gateDraftingToolCall, resolveToolPath } from "./guard.ts";
+import { DRAFTING_TOOLS, draftingToolRules, gateDraftingToolCall } from "./guard.ts";
 import { createPlan, realPlanRoot } from "./plan.ts";
 
 const temp: string[] = [];
@@ -21,7 +21,7 @@ function fixture() {
 	const slug = createPlan(cwd, "p", new Date(2026, 0, 1));
 	const dir = path.join(".pi", "plans", slug);
 	const gate = (toolName: string, input: unknown) =>
-		gateDraftingToolCall({ realPlanRoot: realPlanRoot(cwd, slug), planDir: dir, cwd, toolName, input });
+		gateDraftingToolCall({ cwd, slug, toolName, input });
 	return { cwd, slug, dir, gate };
 }
 
@@ -110,9 +110,14 @@ test("other tools pass only when named in the drafting list", () => {
 	assert.match(gate("manage_extensions", { action: "disable" })!.reason, /only tools without side effects/);
 });
 
-test("tool paths resolve only when Pi's and Hashline's tools agree on them", () => {
-	assert.equal(resolveToolPath("a/b.md", "/w"), "/w/a/b.md");
-	assert.equal(resolveToolPath("/x/b.md", "/w"), "/x/b.md");
-	assert.equal(resolveToolPath("~/y.md", "/w"), path.join(os.homedir(), "y.md"));
-	for (const spelling of ["@a/b.md", "file:///x/y.md", "a\u00a0b.md"]) assert.equal(resolveToolPath(spelling, "/w"), undefined, spelling);
+test("draftingToolRules names the plan directory, allowed tools, anchor edit tools, and drafting bash commands", () => {
+	const { cwd, slug, dir } = fixture();
+	const rules = draftingToolRules(cwd, slug);
+	assert.ok(rules.includes(`${dir}/`));
+	for (const tool of DRAFTING_TOOLS) assert.ok(rules.includes(tool), tool);
+	for (const command of DRAFTING_COMMANDS) assert.ok(rules.includes(command), command);
+	for (const anchorTool of FILE_MUTATION_TOOLS.filter((tool) => !["edit", "write", "copy", "move"].includes(tool))) {
+		assert.ok(rules.includes(anchorTool), anchorTool);
+	}
+	assert.match(rules, /copy and move are blocked/);
 });

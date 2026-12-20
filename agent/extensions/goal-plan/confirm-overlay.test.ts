@@ -3,33 +3,39 @@ import { test } from "node:test";
 
 import { visibleWidth } from "@earendil-works/pi-tui";
 
-import { confirmGoalProposal, createConfirmOverlayComponent } from "./confirm-overlay.ts";
+import { type ConfirmChoice, type ConfirmField, confirmGoalProposal, createConfirmOverlayComponent } from "./confirm-overlay.ts";
 
-const CHOICES = [
-	"Yes, implement in this session",
-	"Yes, clear context and implement",
-	"Keep drafting",
+const CHOICES: ConfirmChoice<"keep" | "clear" | "draft">[] = [
+	{ id: "keep", label: "Yes, implement in this session" },
+	{ id: "clear", label: "Yes, clear context and implement" },
+	{ id: "draft", label: "Keep drafting" },
 ];
 
-function makeLongBody(): string {
-	const lines = [
-		"=== Goal ===",
-		"Objective: 按定稿 D1~D13 和更新后的 S0~S9 计划完成 solution 的 DVB 单前台直播控制重构与常看频道接入，消除可写全局上下文。",
-		"Execution blueprint: .pi/plans/20261219-074648/design.md (Design, Story Breakdown).",
+function makeLongContract(): { heading: string; fields: ConfirmField[]; warnings: string[] } {
+	const fields: ConfirmField[] = [
+		{ label: "Objective", value: "按定稿 D1~D13 和更新后的 S0~S9 计划完成 solution 的 DVB 单前台直播控制重构与常看频道接入，消除可写全局上下文。" },
+		{ label: "Execution blueprint", value: ".pi/plans/20261219-074648/design.md (Design, Story Breakdown)." },
 	];
 	for (let i = 1; i <= 30; i++) {
-		lines.push(`Line ${String(i).padStart(2, "0")}: 详细验收条件与约束条款，包含中英文混排和边界检查项 #${i}`);
+		fields.push({
+			label: `Line ${String(i).padStart(2, "0")}`,
+			value: `详细验收条件与约束条款，包含中英文混排和边界检查项 #${i}`,
+		});
 	}
-	lines.push("", "pi-goal-x will run this command itself before the completion audit:", "  npm test");
-	return lines.join("\n");
+	return {
+		heading: "=== Goal ===",
+		fields,
+		warnings: ["pi-goal-x will run this command itself before the completion audit:\n  npm test"],
+	};
 }
 
 test("long plan renders within overlay height, keeps choices visible, and scrolls cleanly", () => {
-	let result: string | undefined = "UNSET";
+	let result: "keep" | "clear" | "draft" | undefined;
 	let renders = 0;
+	const contract = makeLongContract();
 	const component = createConfirmOverlayComponent({
 		title: "Create this goal and start implementing it?",
-		body: makeLongBody(),
+		...contract,
 		choices: CHOICES,
 		tui: { requestRender: () => { renders++; }, terminal: { rows: 24 } },
 		done: (choice) => { result = choice; },
@@ -91,14 +97,16 @@ test("long plan renders within overlay height, keeps choices visible, and scroll
 	// Select second choice via arrow down + Enter
 	component.handleInput("\u001b[B"); // Down
 	component.handleInput("\r"); // Enter
-	assert.equal(result, CHOICES[1]);
+	assert.equal(result, "clear");
 });
 
-test("short plan renders compactly without scrollbar and supports number pick and cancel", () => {
-	let result: string | undefined = "UNSET";
+test("short plan renders compactly without scrollbar and supports number pick, custom badge, and cancel", () => {
+	let result: "keep" | "clear" | "draft" | undefined = "keep";
 	const component = createConfirmOverlayComponent({
+		badge: " Custom Badge ",
 		title: "Create this goal and start implementing it?",
-		body: "=== Goal ===\nObjective: Ship it.",
+		heading: "=== Goal ===",
+		fields: [{ label: "Objective", value: "Ship it." }],
 		choices: CHOICES,
 		tui: { terminal: { rows: 40 } },
 		done: (choice) => { result = choice; },
@@ -108,6 +116,7 @@ test("short plan renders compactly without scrollbar and supports number pick an
 	// 6 chrome rows + 3 choices + 2 body lines = 11 rows
 	assert.equal(lines.length, 11);
 	const text = lines.join("\n");
+	assert.match(text, /Custom Badge/);
 	assert.doesNotMatch(text, /┃/, "no scrollbar when content fits");
 	assert.doesNotMatch(text, /PgUp\/PgDn/, "scroll hint omitted when content fits");
 
@@ -121,10 +130,11 @@ test("short plan renders compactly without scrollbar and supports number pick an
 test("abort signal closes the overlay immediately with undefined", () => {
 	const controller = new AbortController();
 	let calls = 0;
-	let result: string | undefined = "UNSET";
+	let result: "keep" | "clear" | "draft" | undefined = "keep";
 	const component = createConfirmOverlayComponent({
 		title: "Create this goal and start implementing it?",
-		body: "=== Goal ===\nObjective: Ship it.",
+		heading: "=== Goal ===",
+		fields: [{ label: "Objective", value: "Ship it." }],
 		choices: CHOICES,
 		signal: controller.signal,
 		done: (choice) => {
@@ -142,7 +152,7 @@ test("abort signal closes the overlay immediately with undefined", () => {
 	assert.equal(calls, 1);
 });
 
-test("confirmGoalProposal uses overlay in TUI mode and falls back to select otherwise", async () => {
+test("confirmGoalProposal uses overlay in TUI mode and falls back to select otherwise, returning choice id", async () => {
 	let customOpts: any;
 	const tuiCtx: any = {
 		mode: "tui",
@@ -167,10 +177,11 @@ test("confirmGoalProposal uses overlay in TUI mode and falls back to select othe
 
 	const tuiChoice = await confirmGoalProposal(tuiCtx, {
 		title: "Create this goal and start implementing it?",
-		body: "=== Goal ===\nObjective: Ship it.",
+		heading: "=== Goal ===",
+		fields: [{ label: "Objective", value: "Ship it." }],
 		choices: CHOICES,
 	});
-	assert.equal(tuiChoice, CHOICES[1]);
+	assert.equal(tuiChoice, "clear");
 	assert.equal(customOpts.overlay, true);
 	assert.equal(customOpts.overlayOptions.anchor, "center");
 	assert.equal(customOpts.blocked.kind, "permission");
@@ -191,39 +202,94 @@ test("confirmGoalProposal uses overlay in TUI mode and falls back to select othe
 	const signal = new AbortController().signal;
 	const rpcChoice = await confirmGoalProposal(rpcCtx, {
 		title: "Create this goal and start implementing it?",
-		body: "=== Goal ===\nObjective: Ship it.",
+		heading: "=== Goal ===",
+		fields: [{ label: "Objective", value: "Ship it." }],
+		warnings: ["Heads up:\n  npm test"],
 		choices: CHOICES,
 		signal,
 	});
-	assert.equal(rpcChoice, CHOICES[0]);
+	assert.equal(rpcChoice, "keep");
+	assert.equal(
+		selectArgs.title,
+		"Create this goal and start implementing it?\n\n=== Goal ===\nObjective: Ship it.\n\nHeads up:\n  npm test",
+	);
+	assert.deepEqual(selectArgs.choices, CHOICES.map((c) => c.label));
 	assert.equal(selectArgs.opts.signal, signal);
 	assert.equal(selectArgs.opts.blockedKind, "permission");
+
+	// Empty structured body omits trailing blank lines in non-TUI fallback
+	await confirmGoalProposal(rpcCtx, {
+		title: "Confirm?",
+		fields: [],
+		choices: CHOICES,
+	});
+	assert.equal(selectArgs.title, "Confirm?");
 
 	// Pre-aborted signal returns undefined without opening UI
 	const aborted = new AbortController();
 	aborted.abort();
 	const abortedChoice = await confirmGoalProposal(tuiCtx, {
 		title: "Create this goal and start implementing it?",
-		body: "body",
+		fields: [],
 		choices: CHOICES,
 		signal: aborted.signal,
 	});
 	assert.equal(abortedChoice, undefined);
 });
 
-test("respects width invariants on narrow widths, short terminals, ANSI themes, and CRLF bodies", () => {
+test("styles structured fields and warnings without hardcoded prefix matching", () => {
+	const theme = {
+		fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
+		bg: (color: string, text: string) => `<bg:${color}>${text}</bg:${color}>`,
+		bold: (text: string) => `<b>${text}</b>`,
+	};
+	const component = createConfirmOverlayComponent({
+		title: "Confirm?",
+		heading: "Custom Heading",
+		fields: [
+			{ label: "Arbitrary label", value: "Custom value\ncontinuation line" },
+			{ label: "Empty", value: "" },
+		],
+		warnings: ["Arbitrary warning line:\n  npm test"],
+		choices: CHOICES,
+		theme,
+		tui: { terminal: { rows: 30 } },
+		done: () => {},
+	});
+	const output = component.render(80).join("\n");
+	assert.ok(output.includes("<accent><b>Custom Heading</b></accent>"));
+	assert.ok(output.includes("<accent><b>Arbitrary label:</b></accent> Custom value"));
+	assert.ok(output.includes("continuation line"));
+	assert.ok(!output.includes("<accent>continuation line"));
+	assert.ok(output.includes("<accent><b>Empty:</b></accent>"));
+	assert.ok(output.includes("<warning>Arbitrary warning line:</warning>"));
+	assert.ok(!output.includes("<warning>  npm test</warning>"));
+	assert.ok(output.includes("  npm test"));
+
+	// Verify empty field value is not followed by an extra space in the rendered content line.
+	const emptyContent = component.render(80).find((line) => line.includes("Empty:"));
+	assert.ok(emptyContent);
+	// Between the closing accent tag and the trailing border padding, every character is uniform padding.
+	assert.match(emptyContent, /<accent><b>Empty:<\/b><\/accent> +<border>│<\/border>$/);
+});
+
+test("respects width invariants on narrow widths, short terminals, ANSI themes, and CRLF values", () => {
 	const ansiTheme = {
 		fg: (_color: string, text: string) => `\u001b[36m${text}\u001b[0m`,
 		bg: (_color: string, text: string) => `\u001b[44m${text}\u001b[0m`,
 		bold: (text: string) => `\u001b[1m${text}\u001b[0m`,
 	};
-	const fourChoices = [...CHOICES, "Extra option"];
-	const crlfBody = makeLongBody().replace(/\n/g, "\r\n");
+	const fourChoices: ConfirmChoice[] = [...CHOICES, { id: "extra", label: "Extra option" }];
+	const contract = makeLongContract();
+	const crlfFields = contract.fields.map((f) => ({ label: f.label, value: `${f.value}\r\nmore` }));
+	const crlfWarnings = contract.warnings.map((w) => w.replace(/\n/g, "\r\n"));
 
 	for (const width of [4, 8, 14, 24, 60]) {
 		const component = createConfirmOverlayComponent({
 			title: "Create this goal and start implementing it?",
-			body: crlfBody,
+			heading: contract.heading,
+			fields: crlfFields,
+			warnings: crlfWarnings,
 			choices: fourChoices,
 			tui: { terminal: { rows: 14 } },
 			theme: ansiTheme,

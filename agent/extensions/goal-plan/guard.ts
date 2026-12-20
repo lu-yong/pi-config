@@ -22,7 +22,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { classifyToolCall, DRAFTING_COMMANDS, type UnsafeCommandReason } from "../command-policy/policy.ts";
+import { classifyToolCall, DRAFTING_COMMANDS, FILE_MUTATION_TOOLS, type UnsafeCommandReason } from "../command-policy/policy.ts";
+import { planRelativeDir, realPlanRoot } from "./plan.ts";
 
 /**
  * Tools drafting may use: reading and searching local files and the session,
@@ -40,7 +41,10 @@ export const DRAFTING_TOOLS: ReadonlySet<string> = new Set([
 	"propose_plan_goal",
 ]);
 
-export const BASH_ADVICE =
+/** Anchor edit tools as the prompt names them: every file-mutation tool except the built-ins and the always-blocked transfers. */
+const ANCHOR_EDIT_TOOLS = FILE_MUTATION_TOOLS.filter((tool) => !["edit", "write", "copy", "move"].includes(tool));
+
+const BASH_ADVICE =
 	`Plan drafting bash runs only these commands: ${[...DRAFTING_COMMANDS].join(", ")}; every segment of a compound command must be one of them, with no unquoted globs, braces or ~, no $ outside single quotes, and no variable assignments. Use the read, grep, find and ls tools to read and search files; git is not available while drafting.`;
 
 function bashRejection(reason: UnsafeCommandReason): string {
@@ -58,7 +62,7 @@ function bashRejection(reason: UnsafeCommandReason): string {
  * utils/paths.js; pi-hashline-edit-pro src/paths.ts toCwd). Such spellings
  * are refused rather than guessed.
  */
-export function resolveToolPath(input: string, cwd: string): string | undefined {
+function resolveToolPath(input: string, cwd: string): string | undefined {
 	if (input.startsWith("@") || /^file:/i.test(input) || /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/.test(input)) return undefined;
 	const expanded = input === "~" ? os.homedir() : input.startsWith("~/") ? path.join(os.homedir(), input.slice(2)) : input;
 	return path.resolve(cwd, expanded);
@@ -104,12 +108,19 @@ function isInside(root: string, target: string): boolean {
 	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
+export function draftingToolRules(cwd: string, slug: string): string {
+	const planDir = planRelativeDir(cwd, slug);
+	return [
+		"Tool rules while drafting:",
+		`- Files may change only inside ${planDir}/. Use write or edit with a plain path there (no leading @, no file: URL); ${ANCHOR_EDIT_TOOLS.join(", ")} pass only with such a path; copy and move are blocked.`,
+		`- Bash: ${BASH_ADVICE}`,
+		`- Other tools: only ${[...DRAFTING_TOOLS].join(", ")}. Everything else (codemode, web tools, MCP tools, starting subagents) is blocked until the plan is confirmed.`,
+	].join("\n");
+}
+
 export type DraftingCall = {
-	/** The plan's real directory (see realPlanRoot), or undefined when it does not resolve inside the working directory. */
-	realPlanRoot: string | undefined;
-	/** The plan directory as the model sees it, for messages. */
-	planDir: string;
 	cwd: string;
+	slug: string;
 	toolName: string;
 	input: unknown;
 };
@@ -119,20 +130,23 @@ export function gateDraftingToolCall(call: DraftingCall): { block: true; reason:
 	const verdict = classifyToolCall(call.toolName, call.input, "drafting");
 	if (verdict.kind === "unsafe-command") return { block: true, reason: bashRejection(verdict.reason) };
 	if (verdict.kind === "file-mutation") {
+		const planRoot = realPlanRoot(call.cwd, call.slug);
 		const resolved = verdict.path === undefined ? undefined : resolveToolPath(verdict.path, call.cwd);
 		const real = resolved === undefined ? undefined : realWriteTarget(resolved);
-		if (real !== undefined && call.realPlanRoot !== undefined && isInside(call.realPlanRoot, real)) return undefined;
+		if (real !== undefined && planRoot !== undefined && isInside(planRoot, real)) return undefined;
+		const planDir = planRelativeDir(call.cwd, call.slug);
 		const why = verdict.path === undefined
 			? "this call does not name a target file the drafting guard can verify"
 			: "this call targets a file outside it (symlinks are resolved; hard-linked files, and paths starting with @ or file: or containing unicode spaces, are refused)";
 		return {
 			block: true,
-			reason: `Plan drafting blocked ${call.toolName}: file changes are only allowed inside ${call.planDir}/, and ${why}. Use write or edit with a path inside it; anchor edit tools pass only when they carry such a path, and copy/move are always blocked while drafting.`,
+			reason: `Plan drafting blocked ${call.toolName}: file changes are only allowed inside ${planDir}/, and ${why}. Use write or edit with a path inside it; anchor edit tools pass only when they carry such a path, and copy/move are always blocked while drafting.`,
 		};
 	}
 	if (call.toolName === "bash" || DRAFTING_TOOLS.has(call.toolName)) return undefined;
+	const planDir = planRelativeDir(call.cwd, call.slug);
 	return {
 		block: true,
-		reason: `Plan drafting blocked ${call.toolName}: only tools without side effects are available while drafting (${[...DRAFTING_TOOLS].join(", ")}, bash with read-only commands, and file changes inside ${call.planDir}/). The goal is created through propose_plan_goal after the user confirms.`,
+		reason: `Plan drafting blocked ${call.toolName}: only tools without side effects are available while drafting (${[...DRAFTING_TOOLS].join(", ")}, bash with read-only commands, and file changes inside ${planDir}/). The goal is created through propose_plan_goal after the user confirms.`,
 	};
 }

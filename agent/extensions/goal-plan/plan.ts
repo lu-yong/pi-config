@@ -1,6 +1,7 @@
 /**
  * Plans: where a plan lives, the drafting state kept in the session, what a
- * finished plan must contain, and the pi-goal-x objective it turns into.
+ * finished plan must contain, the drafting instructions, and the pi-goal-x
+ * contract/objective it turns into.
  *
  * A plan is a directory `.pi/plans/<slug>/` holding `design.md` (Design and
  * Story Breakdown). Several plans can sit side by side, one per goal. The
@@ -18,10 +19,10 @@ import path from "node:path";
 
 import { isSessionModelOverride, type SessionModelOverride } from "./settings.ts";
 
-export const PLANS_DIR = ".pi/plans";
-export const DESIGN_FILE = "design.md";
+const PLANS_DIR = ".pi/plans";
+const DESIGN_FILE = "design.md";
 export const STATE_ENTRY = "goal-plan";
-export const DESIGN_SECTIONS = ["Design", "Story Breakdown"] as const;
+const DESIGN_SECTIONS = ["Design", "Story Breakdown"] as const;
 
 export type DraftState =
 	| { phase: "idle" }
@@ -54,13 +55,17 @@ export function planPaths(cwd: string, slug: string): PlanPaths {
 	return { root, design: path.join(root, DESIGN_FILE) };
 }
 
+export function planRelativeDir(cwd: string, slug: string): string {
+	return path.relative(cwd, planPaths(cwd, slug).root);
+}
+
 /** A slug is one path segment of lowercase ASCII letters, digits and dashes. */
-export function isValidSlug(slug: unknown): slug is string {
+function isValidSlug(slug: unknown): slug is string {
 	return typeof slug === "string" && /^[a-z0-9][a-z0-9-]{0,99}$/.test(slug);
 }
 
 /** `YYYYMMDD-HHMMSS` in local time, plus up to 40 ASCII letters/digits from the topic. */
-export function planSlug(topic: string, now: Date): string {
+function planSlug(topic: string, now: Date): string {
 	const pad = (value: number) => String(value).padStart(2, "0");
 	const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 	const words = topic.toLowerCase().match(/[a-z0-9]+/g)?.join("-").slice(0, 40).replace(/-+$/, "");
@@ -219,6 +224,18 @@ export type GoalProposal = {
 	verificationContract?: string;
 };
 
+export interface GoalContractField {
+	label: string;
+	value: string;
+}
+
+export interface GoalContract {
+	heading: string;
+	fields: readonly GoalContractField[];
+	warnings: readonly string[];
+	objective: string;
+}
+
 const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
 const items = (values: string[]) => values.map(oneLine).filter(Boolean);
 /** How pi-goal-x finds a command to run before the audit (extensions/goal-contract.ts). */
@@ -245,33 +262,105 @@ export function proposalProblem(proposal: GoalProposal): string | undefined {
 }
 
 /** The command pi-goal-x will run itself before the completion audit, if the contract names one. */
-export function verifyCommand(proposal: GoalProposal): string | undefined {
+function verifyCommand(proposal: GoalProposal): string | undefined {
 	return proposal.verificationContract ? VERIFY_COMMAND.exec(proposal.verificationContract)?.[1] : undefined;
 }
 
 /** The stable part of the blueprint line also identifies goals made by older versions. */
-export function blueprintReference(cwd: string, slug: string): string {
+function blueprintReference(cwd: string, slug: string): string {
 	return `Execution blueprint: ${path.relative(cwd, planPaths(cwd, slug).design)}`;
 }
 
+/** Whether an existing pi-goal-x objective already points to this plan's blueprint. */
+export function objectiveMatchesPlan(objective: string | undefined, cwd: string, slug: string): boolean {
+	const marker = blueprintReference(cwd, slug);
+	return objective?.split("\n").some((line) => line.startsWith(`${marker} `)) ?? false;
+}
+
 /**
- * The objective handed to pi-goal-x's `/goal-direct`, in the shape its own
- * drafting produces. Every field is one line, so no field can start a line
- * of its own; the verification contract is kept verbatim. With contracts
- * disabled in pi-goal-x the contract is left out, so a later change of that
- * setting cannot make the confirmed goal run a command the user was told
- * would not run.
+ * Why the confirmed objective would not do what the user confirmed under the
+ * current pi-goal-x settings, or undefined when it still does. A confirmation
+ * recorded before settings were kept is checked against the length limit only.
  */
-export function buildGoalObjective(proposal: GoalProposal, cwd: string, slug: string, contractsDisabled = false): string {
+export function settingsChange(
+	confirmedWith: ConfirmedSettings | undefined,
+	current: { objectiveMaxChars?: number; contractsDisabled: boolean },
+	objective: string,
+): string | undefined {
+	if (current.objectiveMaxChars && objective.length > current.objectiveMaxChars) {
+		return `The confirmed goal is ${objective.length} characters, over pi-goal-x's objectiveMaxChars of ${current.objectiveMaxChars}.`;
+	}
+	if (confirmedWith && confirmedWith.contractsDisabled !== current.contractsDisabled) {
+		return "pi-goal-x's disableContracts changed since the goal was confirmed, so its verification contract would behave differently.";
+	}
+	return undefined;
+}
+
+export function approvedPlanMessage(cwd: string, slug: string): string {
+	return `Implement the approved plan in ${path.relative(cwd, planPaths(cwd, slug).design)}.`;
+}
+
+/**
+ * Build both the structured confirmation contract and the exact objective text
+ * handed to pi-goal-x's `/goal-direct` from a single source. Every field is
+ * one line, so no field can start a line of its own; the verification contract
+ * is kept verbatim. With contracts disabled in pi-goal-x the contract is left
+ * out, so a later change of that setting cannot make the confirmed goal run a
+ * command the user was told would not run.
+ */
+export function buildGoalContract(
+	proposal: GoalProposal,
+	cwd: string,
+	slug: string,
+	contractsDisabled = false,
+): GoalContract {
+	const heading = "=== Goal ===";
 	const contract = contractsDisabled ? undefined : proposal.verificationContract?.trim();
+	const fields: GoalContractField[] = [
+		{ label: "Objective", value: oneLine(proposal.objective) },
+		{
+			label: "Execution blueprint",
+			value: `${path.relative(cwd, planPaths(cwd, slug).design)} (${DESIGN_SECTIONS.join(", ")}). Read it before starting and follow its implementation order and acceptance criteria. If the plan has multiple milestones worth tracking and goal tasks are enabled, use set_goal_tasks to propose them from the plan before editing code.`,
+		},
+		{ label: "Success criteria", value: items(proposal.successCriteria).join("; ") },
+		{ label: "Boundaries", value: `out of scope: ${items(proposal.outOfScope).join("; ")}` },
+		{ label: "Constraints", value: items(proposal.constraints).join("; ") },
+		...(contract ? [{ label: "Verification contract", value: contract }] : []),
+		{ label: "If blocked", value: oneLine(proposal.blockerRule) },
+	];
+	const objective = [heading, ...fields.map((field) => `${field.label}: ${field.value}`)].join("\n");
+	const command = verifyCommand(proposal);
+	const warnings = !command
+		? []
+		: contractsDisabled
+			? [`Completion contracts are disabled in pi-goal-x (disableContracts): the verification contract is left out and this command will not run:\n  ${command}`]
+			: [`pi-goal-x will run this command itself before the completion audit:\n  ${command}`];
+	return { heading, fields, warnings, objective };
+}
+
+/**
+ * The system-prompt section kept in force while drafting. Tool-rule text is
+ * supplied by the Drafting guard so rules and enforcement stay co-located.
+ */
+export function draftingSection(cwd: string, slug: string, toolRules: string): string {
+	const design = path.relative(cwd, planPaths(cwd, slug).design);
 	return [
-		"=== Goal ===",
-		`Objective: ${oneLine(proposal.objective)}`,
-		`${blueprintReference(cwd, slug)} (Design, Story Breakdown). Read it before starting and follow its implementation order and acceptance criteria. If the plan has multiple milestones worth tracking and goal tasks are enabled, use set_goal_tasks to propose them from the plan before editing code.`,
-		`Success criteria: ${items(proposal.successCriteria).join("; ")}`,
-		`Boundaries: out of scope: ${items(proposal.outOfScope).join("; ")}`,
-		`Constraints: ${items(proposal.constraints).join("; ")}`,
-		...(contract ? [`Verification contract: ${contract}`] : []),
-		`If blocked: ${oneLine(proposal.blockerRule)}`,
+		"[PLAN DRAFTING ACTIVE]",
+		`You are drafting an implementation plan. Do not implement it. Write the plan in ${design}. Make it self-contained so it can be implemented in a fresh session with no drafting history.`,
+		"Work through 3 stages. Each stage: analyze -> write -> move on. Ask the user only when key information is missing. Go back a stage if the user changes their mind.",
+		"",
+		`Stage 1 as-is: read the code. Map the real paths, APIs, data shapes and components involved; list the affected modules. Write it under ## ${DESIGN_SECTIONS[0]} in ${design}.`,
+		`Stage 2 design: recommend one approach; note the alternatives and why they were rejected. Cover compatibility, rollback and how the result will be verified. Write it under ## ${DESIGN_SECTIONS[0]}.`,
+		`Stage 3 story: split the work into vertical slices, each an end-to-end deliverable: what it delivers, which layers it touches, and how it is accepted. Record implementation order and dependencies where they matter. Write this under ## ${DESIGN_SECTIONS[1]}.`,
+		"",
+		"Finish: when both design sections have content and the goal contract is clear, call propose_plan_goal on its own. The user chooses whether to start in this session, start in a fresh session, or keep drafting. Execution tasks are proposed in pi-goal-x when the goal needs tracked milestones. Put a command pi-goal-x should run before completion only in verificationContract, as Verify command: `...`.",
+		"",
+		toolRules,
 	].join("\n");
+}
+
+export function draftingStartMessage(topic: string, resumed: boolean): string {
+	return resumed
+		? ["[PLAN DRAFTING] Continue the current plan with this new input from the user:", topic].join("\n")
+		: ["[PLAN DRAFTING] Start a new plan for this topic, beginning with stage 1:", topic].join("\n");
 }

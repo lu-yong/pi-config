@@ -5,17 +5,20 @@ import path from "node:path";
 import { afterEach, test } from "node:test";
 
 import {
-	buildGoalObjective,
+	approvedPlanMessage,
+	buildGoalContract,
 	createPlan,
-	isValidSlug,
+	draftingSection,
+	draftingStartMessage,
+	objectiveMatchesPlan,
 	planPaths,
 	planProblem,
-	planSlug,
+	planRelativeDir,
 	proposalProblem,
 	realPlanRoot,
 	restoreDraftState,
+	settingsChange,
 	STATE_ENTRY,
-	verifyCommand,
 } from "./plan.ts";
 import { writeFinishedPlan } from "./test-fixtures.ts";
 
@@ -37,28 +40,26 @@ const proposal = {
 	blockerRule: "Stop and ask",
 };
 
-test("plan slugs sort by time and keep only ASCII words from the topic", () => {
-	const now = new Date(2026, 0, 2, 3, 4, 5);
-	assert.equal(planSlug("Add CSV export to Reports!", now), "20260102-030405-add-csv-export-to-reports");
-	assert.equal(planSlug("导出 CSV", now), "20260102-030405-csv");
-	assert.equal(planSlug("导出报表", now), "20260102-030405");
-	assert.equal(planSlug("a".repeat(60), now).length, "20260102-030405-".length + 40);
-	assert.ok(!planSlug("one two three four five six seven eight nine", now).endsWith("-"));
-	assert.ok(isValidSlug(planSlug("x", now)));
-	for (const bad of ["", "../src", "a/b", "A", ".hidden", 7]) assert.equal(isValidSlug(bad), false, String(bad));
-});
-
-test("createPlan makes an exclusive directory with a skeleton; same-second plans get distinct directories", () => {
+test("createPlan makes sortable ASCII slugs, exclusive directories, and distinct same-second names", () => {
 	const cwd = makeCwd();
 	const now = new Date(2026, 0, 2, 3, 4, 5);
 	const first = createPlan(cwd, "导出报表", now);
 	const second = createPlan(cwd, "导出报表", now);
+	const ascii = createPlan(cwd, "Add CSV export to Reports!", now);
+	const mixed = createPlan(cwd, "导出 CSV", now);
+	const long = createPlan(cwd, "a".repeat(60), now);
+	const trimmedDash = createPlan(cwd, "one two three four five six seven eight nine", now);
 	assert.equal(first, "20260102-030405");
 	assert.equal(second, "20260102-030405-2");
+	assert.equal(ascii, "20260102-030405-add-csv-export-to-reports");
+	assert.equal(mixed, "20260102-030405-csv");
+	assert.equal(long.length, "20260102-030405-".length + 40);
+	assert.ok(!trimmedDash.endsWith("-"));
 	const paths = planPaths(cwd, first);
 	assert.deepEqual(fs.readdirSync(paths.root), ["design.md"]);
 	assert.equal(fs.readFileSync(paths.design, "utf8"), "# 导出报表\n\n## Design\n\n## Story Breakdown\n");
 	assert.equal(realPlanRoot(cwd, first), paths.root);
+	assert.equal(planRelativeDir(cwd, first), path.join(".pi", "plans", first));
 });
 
 test("another process creating .pi, .pi/plans or the same slug first does not fail the plan", () => {
@@ -118,7 +119,7 @@ test("a plan is finished when its design and story breakdown both have content",
 	assert.match(planProblem(paths, cwd)!, /is missing/);
 });
 
-test("drafting state is the latest valid entry on the branch", () => {
+test("drafting state is the latest valid entry on the branch and rejects unsafe slugs", () => {
 	const entry = (data: unknown) => ({ type: "custom", customType: STATE_ENTRY, data });
 	assert.deepEqual(restoreDraftState([]), { phase: "idle" });
 	const drafting = { phase: "drafting", slug: "p1", topic: "t" };
@@ -126,8 +127,9 @@ test("drafting state is the latest valid entry on the branch", () => {
 	assert.deepEqual(restoreDraftState([entry(drafting)]), drafting);
 	assert.deepEqual(restoreDraftState([entry(drafting), entry(confirmed)]), confirmed);
 	assert.deepEqual(restoreDraftState([entry(confirmed), entry({ phase: "idle" })]), { phase: "idle" });
+	const invalidSlugs = ["", "../src", "a/b", "A", ".hidden", 7].map((slug) => entry({ phase: "drafting", slug, topic: "t" }));
 	assert.deepEqual(
-		restoreDraftState([entry(drafting), entry({ phase: "drafting", slug: "../../src", topic: "t" }), entry({ phase: "confirmed", slug: "p1", topic: "t" }), entry("junk")]),
+		restoreDraftState([entry(drafting), ...invalidSlugs, entry({ phase: "confirmed", slug: "p1", topic: "t" }), entry("junk")]),
 		drafting,
 		"invalid entries, including unsafe slugs, are skipped",
 	);
@@ -148,21 +150,68 @@ test("a proposal needs every contract field, and a verify command only in verifi
 	assert.equal(proposalProblem({ ...proposal, verificationContract: "Verify command: `npm test`" }), undefined);
 });
 
-test("the goal objective uses pi-goal-x's block shape, one line per field, and keeps the contract verbatim", () => {
+test("buildGoalContract produces matching objective text, structured fields, and contract warnings", () => {
 	const cwd = makeCwd();
-	const contract = "Verify command: `node -e \"console.log('a  b')\"`";
-	const objective = buildGoalObjective({ ...proposal, objective: "Add CSV\nexport", verificationContract: contract }, cwd, "p1");
-	assert.deepEqual(objective.split("\n"), [
+	const command = "node -e \"console.log('a  b')\"";
+	const contractText = `Verify command: \`${command}\``;
+	const contract = buildGoalContract({ ...proposal, objective: "Add CSV\nexport", verificationContract: contractText }, cwd, "p1");
+	assert.equal(contract.heading, "=== Goal ===");
+	assert.deepEqual(contract.objective.split("\n"), [
 		"=== Goal ===",
 		"Objective: Add CSV export",
 		`Execution blueprint: ${path.join(".pi", "plans", "p1", "design.md")} (Design, Story Breakdown). Read it before starting and follow its implementation order and acceptance criteria. If the plan has multiple milestones worth tracking and goal tasks are enabled, use set_goal_tasks to propose them from the plan before editing code.`,
 		"Success criteria: Download works; Tests pass",
 		"Boundaries: out of scope: PDF export",
 		"Constraints: No new dependencies",
-		`Verification contract: ${contract}`,
+		`Verification contract: ${contractText}`,
 		"If blocked: Stop and ask",
 	]);
-	assert.equal(verifyCommand({ ...proposal, verificationContract: contract }), "node -e \"console.log('a  b')\"", "spaces inside the command survive");
-	assert.equal(verifyCommand(proposal), undefined);
-	assert.ok(!buildGoalObjective(proposal, cwd, "p1").includes("Verification contract"));
+	assert.deepEqual(
+		contract.fields.map((field) => field.label),
+		["Objective", "Execution blueprint", "Success criteria", "Boundaries", "Constraints", "Verification contract", "If blocked"],
+	);
+	assert.deepEqual(contract.warnings, [
+		`pi-goal-x will run this command itself before the completion audit:\n  ${command}`,
+	]);
+
+	const disabled = buildGoalContract({ ...proposal, verificationContract: contractText }, cwd, "p1", true);
+	assert.ok(!disabled.objective.includes("Verification contract"));
+	assert.deepEqual(disabled.warnings, [
+		`Completion contracts are disabled in pi-goal-x (disableContracts): the verification contract is left out and this command will not run:\n  ${command}`,
+	]);
+
+	const plain = buildGoalContract(proposal, cwd, "p1");
+	assert.ok(!plain.objective.includes("Verification contract"));
+	assert.deepEqual(plain.warnings, []);
+});
+
+test("objectiveMatchesPlan matches current and legacy blueprint wording", () => {
+	const cwd = makeCwd();
+	const contract = buildGoalContract(proposal, cwd, "p1");
+	assert.equal(objectiveMatchesPlan(contract.objective, cwd, "p1"), true);
+	const legacy = contract.objective.replace(/\(Design, Story Breakdown\).*/, "(Design, Story Breakdown, Task Plan) and the task cards in tasks/.");
+	assert.equal(objectiveMatchesPlan(legacy, cwd, "p1"), true);
+	assert.equal(objectiveMatchesPlan(contract.objective, cwd, "p2"), false);
+	assert.equal(objectiveMatchesPlan(undefined, cwd, "p1"), false);
+});
+
+test("settingsChange detects objectiveMaxChars overflow and disableContracts drift", () => {
+	assert.equal(settingsChange({ contractsDisabled: false, objectiveMaxChars: 500 }, { contractsDisabled: false, objectiveMaxChars: 500 }, "short"), undefined);
+	assert.match(settingsChange({ contractsDisabled: false }, { contractsDisabled: false, objectiveMaxChars: 4 }, "12345")!, /objectiveMaxChars of 4/);
+	assert.match(settingsChange({ contractsDisabled: false }, { contractsDisabled: true }, "short")!, /disableContracts changed/);
+	assert.equal(settingsChange(undefined, { contractsDisabled: true }, "short"), undefined);
+});
+
+test("draftingSection, draftingStartMessage, and approvedPlanMessage reference the plan design file", () => {
+	const cwd = makeCwd();
+	const design = path.join(".pi", "plans", "p1", "design.md");
+	const section = draftingSection(cwd, "p1", "Tool rules while drafting:\n- custom rule");
+	assert.match(section, /\[PLAN DRAFTING ACTIVE\]/);
+	assert.ok(section.includes(design));
+	assert.ok(section.includes("## Design"));
+	assert.ok(section.includes("## Story Breakdown"));
+	assert.ok(section.endsWith("Tool rules while drafting:\n- custom rule"));
+	assert.match(draftingStartMessage("CSV", false), /Start a new plan[\s\S]*CSV/);
+	assert.match(draftingStartMessage("more", true), /Continue the current plan[\s\S]*more/);
+	assert.equal(approvedPlanMessage(cwd, "p1"), `Implement the approved plan in ${design}.`);
 });

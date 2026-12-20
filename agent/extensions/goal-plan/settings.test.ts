@@ -1,171 +1,171 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, test } from "node:test";
 
 import {
-	defaultGoalPlanSettings,
-	formatSessionOverride,
+	buildConfirmChoices,
 	isSessionModelOverride,
-	parseGoalPlanSettings,
+	loadGoalPlanSettings,
 	resolveNewSessionOverride,
 } from "./settings.ts";
 
+const tempDirs: string[] = [];
+afterEach(() => {
+	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function writeSettingsFile(content?: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "goal-plan-settings-"));
+	tempDirs.push(dir);
+	if (content !== undefined) {
+		fs.writeFileSync(path.join(dir, "extensions-settings.json"), content, "utf8");
+	}
+	return dir;
+}
+
 test("missing or empty settings returns defaults without warnings", () => {
-	assert.deepEqual(parseGoalPlanSettings(undefined), defaultGoalPlanSettings());
-	assert.deepEqual(parseGoalPlanSettings("   "), defaultGoalPlanSettings());
+	const missingDir = writeSettingsFile();
+	assert.deepEqual(loadGoalPlanSettings(missingDir), { newSessionMode: "preset", warnings: [] });
+
+	const emptyDir = writeSettingsFile("   ");
+	assert.deepEqual(loadGoalPlanSettings(emptyDir), { newSessionMode: "preset", warnings: [] });
+
+	const absentSectionDir = writeSettingsFile(JSON.stringify({ qna: { autoExtract: false } }));
+	assert.deepEqual(loadGoalPlanSettings(absentSectionDir), { newSessionMode: "preset", warnings: [] });
 });
 
-test("parses unified nested model object shape inside newSession and flat section", () => {
-	const nested = parseGoalPlanSettings(
+test("loads canonical goal-plan shape with mode and model object", () => {
+	const dir = writeSettingsFile(
 		JSON.stringify({
 			"goal-plan": {
-				newSession: {
-					mode: "current",
-					model: {
-						provider: "magpie",
-						id: "desktop/group/glm-flash",
-						thinking: "high",
-					},
-				},
-			},
-		}),
-	);
-	assert.equal(nested.newSessionMode, "current");
-	assert.deepEqual(nested.newSessionPreset, {
-		provider: "magpie",
-		model: "desktop/group/glm-flash",
-		thinkingLevel: "high",
-	});
-	assert.deepEqual(nested.warnings, []);
-
-	const flat = parseGoalPlanSettings(
-		JSON.stringify({
-			"goal-plan": {
+				mode: "current",
 				model: {
-					provider: "anthropic",
-					id: "claude-sonnet-4",
-				},
-				thinking: "low",
-			},
-		}),
-	);
-	assert.equal(flat.newSessionMode, "preset");
-	assert.deepEqual(flat.newSessionPreset, {
-		provider: "anthropic",
-		model: "claude-sonnet-4",
-		thinkingLevel: "low",
-	});
-	assert.deepEqual(flat.warnings, []);
-});
-
-test("parses nested newSession preset with model, thinkingLevel, and mode", () => {
-	const parsed = parseGoalPlanSettings(
-		JSON.stringify({
-			"goal-plan": {
-				newSession: {
-					mode: "current",
 					provider: "magpie",
-					model: "desktop/group/glm-flash",
-					thinkingLevel: "high",
+					id: "desktop/group/glm-flash",
+					thinking: "high",
 				},
 			},
 		}),
 	);
-	assert.equal(parsed.newSessionMode, "current");
-	assert.deepEqual(parsed.newSessionPreset, {
-		provider: "magpie",
-		model: "desktop/group/glm-flash",
-		thinkingLevel: "high",
+	assert.deepEqual(loadGoalPlanSettings(dir), {
+		newSessionMode: "current",
+		newSessionPreset: {
+			provider: "magpie",
+			model: "desktop/group/glm-flash",
+			thinkingLevel: "high",
+		},
+		warnings: [],
 	});
-	assert.deepEqual(parsed.warnings, []);
-	assert.equal(formatSessionOverride(parsed.newSessionPreset!), "magpie/desktop/group/glm-flash, thinking: high");
-});
-
-test("accepts flat shape and snake_case aliases like pi-goal-x-settings.json", () => {
-	const parsed = parseGoalPlanSettings(
-		JSON.stringify({
-			"goal-plan": {
-				provider: "anthropic",
-				id: "claude-sonnet-4",
-				thinking_level: "medium",
-			},
-		}),
-	);
-	assert.equal(parsed.newSessionMode, "preset");
-	assert.deepEqual(parsed.newSessionPreset, {
-		provider: "anthropic",
-		model: "claude-sonnet-4",
-		thinkingLevel: "medium",
-	});
-	assert.deepEqual(parsed.warnings, []);
 });
 
 test("supports thinking-only preset without overriding model", () => {
-	const parsed = parseGoalPlanSettings(JSON.stringify({ "goal-plan": { newSession: { thinking: "low" } } }));
-	assert.deepEqual(parsed.newSessionPreset, { thinkingLevel: "low" });
-	assert.equal(formatSessionOverride(parsed.newSessionPreset!), "thinking: low");
-	assert.deepEqual(parsed.warnings, []);
-
-	const nestedThinking = parseGoalPlanSettings(
-		JSON.stringify({ "goal-plan": { newSession: { model: { thinking: "medium" } } } }),
+	const dir = writeSettingsFile(
+		JSON.stringify({
+			"goal-plan": {
+				model: {
+					thinking: "low",
+				},
+			},
+		}),
 	);
-	assert.deepEqual(nestedThinking.newSessionPreset, { thinkingLevel: "medium" });
-	assert.deepEqual(nestedThinking.warnings, []);
+	const settings = loadGoalPlanSettings(dir);
+	assert.equal(settings.newSessionMode, "preset");
+	assert.deepEqual(settings.newSessionPreset, { thinkingLevel: "low" });
+	assert.deepEqual(settings.warnings, []);
+	assert.deepEqual(buildConfirmChoices(settings, true), [
+		{ id: "keep-context", label: "Yes, implement in this session" },
+		{ id: "clear-preset", label: "Yes, clear context and implement (thinking: low)" },
+		{ id: "clear-current", label: "Yes, clear context and implement (follow current session)" },
+		{ id: "keep-drafting", label: "Keep drafting" },
+	]);
 });
 
-test("records warnings on invalid JSON, partial model, or bad thinking level without throwing", () => {
-	const broken = parseGoalPlanSettings("{not-json");
+test("records warnings on invalid JSON, non-object shapes, invalid mode, partial model, or bad thinking without throwing", () => {
+	const broken = loadGoalPlanSettings(writeSettingsFile("{not-json"));
 	assert.equal(broken.newSessionPreset, undefined);
 	assert.equal(broken.warnings.length, 1);
 	assert.match(broken.warnings[0], /extensions-settings\.json/);
 
-	const partial = parseGoalPlanSettings(
-		JSON.stringify({
-			"goal-plan": {
-				newSession: {
-					mode: "bogus",
-					provider: "magpie",
-					thinkingLevel: "ultra",
-				},
-			},
-		}),
-	);
-	assert.equal(partial.newSessionMode, "preset");
-	assert.equal(partial.newSessionPreset, undefined);
-	assert.equal(partial.warnings.length, 3);
-
-	const partialNested = parseGoalPlanSettings(
-		JSON.stringify({
-			"goal-plan": {
-				newSession: {
-					model: {
-						provider: "magpie",
-						thinking: "bad",
-					},
-				},
-			},
-		}),
-	);
-	assert.equal(partialNested.newSessionPreset, undefined);
-	assert.equal(partialNested.warnings.length, 2);
-	assert.match(partialNested.warnings[0], /model\.provider.*model\.id/);
-
-	const emptyNested = parseGoalPlanSettings(JSON.stringify({ "goal-plan": { newSession: { model: {} } } }));
-	assert.equal(emptyNested.newSessionPreset, undefined);
-	assert.equal(emptyNested.warnings.length, 1);
-	assert.match(emptyNested.warnings[0], /model\.provider.*model\.id/);
-
-	const blankNested = parseGoalPlanSettings(
-		JSON.stringify({ "goal-plan": { newSession: { model: { provider: "  ", id: "  " } } } }),
-	);
-	assert.equal(blankNested.newSessionPreset, undefined);
-	assert.equal(blankNested.warnings.length, 1);
-	assert.match(blankNested.warnings[0], /model\.provider.*model\.id/);
-
-	for (const badModel of [[], 123]) {
-		const res = parseGoalPlanSettings(JSON.stringify({ "goal-plan": { newSession: { model: badModel } } }));
+	for (const raw of ["[]", '"hello"', JSON.stringify({ "goal-plan": "bad" }), JSON.stringify({ "goal-plan": [] })]) {
+		const res = loadGoalPlanSettings(writeSettingsFile(raw));
+		assert.equal(res.newSessionMode, "preset");
 		assert.equal(res.newSessionPreset, undefined);
 		assert.equal(res.warnings.length, 1);
 	}
+
+	const invalidFields = loadGoalPlanSettings(
+		writeSettingsFile(
+			JSON.stringify({
+				"goal-plan": {
+					mode: "bogus",
+					model: {
+						provider: "magpie",
+						thinking: "ultra",
+					},
+				},
+			}),
+		),
+	);
+	assert.equal(invalidFields.newSessionMode, "preset");
+	assert.equal(invalidFields.newSessionPreset, undefined);
+	assert.equal(invalidFields.warnings.length, 3);
+	assert.match(invalidFields.warnings[0], /invalid mode/);
+	assert.match(invalidFields.warnings[1], /model\.provider.*model\.id/);
+	assert.match(invalidFields.warnings[2], /invalid model\.thinking/);
+
+	for (const badModel of [{}, { provider: "  ", id: "  " }, [], 123, "magpie/glm"]) {
+		const res = loadGoalPlanSettings(writeSettingsFile(JSON.stringify({ "goal-plan": { model: badModel } })));
+		assert.equal(res.newSessionPreset, undefined);
+		assert.equal(res.warnings.length, 1);
+	}
+
+	const badThinkingOnly = loadGoalPlanSettings(
+		writeSettingsFile(JSON.stringify({ "goal-plan": { model: { thinking: "bad" } } })),
+	);
+	assert.equal(badThinkingOnly.newSessionPreset, undefined);
+	assert.equal(badThinkingOnly.warnings.length, 1);
+	assert.match(badThinkingOnly.warnings[0], /invalid model\.thinking/);
+
+	const legacy = loadGoalPlanSettings(
+		writeSettingsFile(
+			JSON.stringify({
+				"goal-plan": {
+					newSession: { provider: "magpie", model: "glm-flash" },
+					thinking_level: "high",
+				},
+			}),
+		),
+	);
+	assert.equal(legacy.newSessionPreset, undefined);
+	assert.equal(legacy.warnings.length, 1);
+	assert.match(legacy.warnings[0], /unsupported legacy key\(s\).*newSession.*thinking_level/);
+});
+
+test("buildConfirmChoices orders options by mode and omits clear choices when context cannot be cleared", () => {
+	assert.deepEqual(buildConfirmChoices({ newSessionMode: "preset", warnings: [] }, true), [
+		{ id: "keep-context", label: "Yes, implement in this session" },
+		{ id: "clear-current", label: "Yes, clear context and implement" },
+		{ id: "keep-drafting", label: "Keep drafting" },
+	]);
+
+	const withPreset = {
+		newSessionMode: "current" as const,
+		newSessionPreset: { provider: "magpie", model: "glm-flash", thinkingLevel: "high" as const },
+		warnings: [],
+	};
+	assert.deepEqual(buildConfirmChoices(withPreset, true), [
+		{ id: "keep-context", label: "Yes, implement in this session" },
+		{ id: "clear-current", label: "Yes, clear context and implement (follow current session)" },
+		{ id: "clear-preset", label: "Yes, clear context and implement (magpie/glm-flash, thinking: high)" },
+		{ id: "keep-drafting", label: "Keep drafting" },
+	]);
+
+	assert.deepEqual(buildConfirmChoices(withPreset, false), [
+		{ id: "keep-context", label: "Yes, implement in this session" },
+		{ id: "keep-drafting", label: "Keep drafting" },
+	]);
 });
 
 test("resolveNewSessionOverride merges preset fields over current session", () => {
@@ -185,16 +185,6 @@ test("resolveNewSessionOverride merges preset fields over current session", () =
 	);
 	assert.deepEqual(resolveNewSessionOverride(undefined, current), current);
 	assert.equal(resolveNewSessionOverride(undefined, undefined), undefined);
-});
-
-test("rejects non-object root, non-object section, non-object newSession, and whitespace-only fields", () => {
-	assert.equal(parseGoalPlanSettings("[]").warnings.length, 1);
-	assert.equal(parseGoalPlanSettings('"hello"').warnings.length, 1);
-	assert.equal(parseGoalPlanSettings(JSON.stringify({ "goal-plan": "bad" })).warnings.length, 1);
-	assert.equal(parseGoalPlanSettings(JSON.stringify({ "goal-plan": { newSession: "bad" } })).warnings.length, 1);
-	const blank = parseGoalPlanSettings(JSON.stringify({ "goal-plan": { newSession: { provider: "  ", model: "  " } } }));
-	assert.equal(blank.newSessionPreset, undefined);
-	assert.equal(blank.warnings.length, 1);
 });
 
 test("isSessionModelOverride validates persisted override payloads", () => {
