@@ -31,6 +31,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, parseSessionEntries, SessionManager } from "@earendil-works/pi-coding-agent";
 
+import { loadExtensionSection } from "../extension-settings/settings.ts";
 import { createGoal, type EventBus, focusedGoalObjective, goalCreationSettings, isGoalXLoaded } from "../goal-x-rpc/rpc.ts";
 import { confirmGoalProposal } from "./confirm-overlay.ts";
 import { gateDraftingToolCall } from "./guard.ts";
@@ -53,12 +54,12 @@ import {
 import { draftingSection, draftingStartMessage } from "./prompts.ts";
 import {
 	formatSessionOverride,
+	GOAL_PLAN_SETTINGS_KEY,
 	type GoalPlanSettings,
 	isThinkingLevel,
-	parseGoalPlanSettings,
+	normalizeGoalPlanSettings,
 	resolveNewSessionOverride,
 	type SessionModelOverride,
-	SETTINGS_FILE,
 } from "./settings.ts";
 
 export const PROPOSE_TOOL = "propose_plan_goal";
@@ -71,23 +72,16 @@ const CLEAR_CONTEXT = "Yes, clear context and implement";
 const KEEP_DRAFTING = "Keep drafting";
 
 export interface GoalPlanOptions {
-	/** Override the directory holding `goal-plan-settings.json` (defaults to Pi's agent dir). */
+	/** Override the directory holding `extensions-settings.json` (defaults to Pi's agent dir). */
 	agentDir?: string;
 }
 
 function loadGoalPlanSettings(agentDir: string): GoalPlanSettings {
-	const file = path.join(agentDir, SETTINGS_FILE);
-	let raw: string | undefined;
-	try {
-		raw = fs.readFileSync(file, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return parseGoalPlanSettings(undefined);
-		return {
-			newSessionMode: "preset",
-			warnings: [`Could not read ${SETTINGS_FILE}: ${error instanceof Error ? error.message : String(error)}`],
-		};
-	}
-	return parseGoalPlanSettings(raw);
+	const { section, warnings } = loadExtensionSection(agentDir, GOAL_PLAN_SETTINGS_KEY);
+	const normalized = normalizeGoalPlanSettings(section);
+	return warnings.length > 0
+		? { ...normalized, warnings: [...warnings, ...normalized.warnings] }
+		: normalized;
 }
 
 function currentSessionOverride(ctx: ExtensionContext, pi: ExtensionAPI): SessionModelOverride | undefined {

@@ -1,12 +1,16 @@
 /**
- * Configuration for goal-plan, read from `~/.pi/agent/goal-plan-settings.json`.
+ * Configuration for goal-plan, read from the `"goal-plan"` section of
+ * `~/.pi/agent/extensions-settings.json`.
  *
  * Pure parsing lives here so tests can exercise every shape without touching
  * the filesystem. Any missing file, broken JSON, or invalid field degrades
  * safely to defaults while recording human-readable warnings.
  */
 
-export const SETTINGS_FILE = "goal-plan-settings.json";
+import { EXTENSIONS_SETTINGS_FILE, extractExtensionSection } from "../extension-settings/settings.ts";
+
+export const GOAL_PLAN_SETTINGS_KEY = "goal-plan";
+const SECTION_LABEL = `${EXTENSIONS_SETTINGS_FILE} (${GOAL_PLAN_SETTINGS_KEY})`;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type GoalPlanThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -54,24 +58,28 @@ function readString(value: unknown): string | undefined {
 	return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 export function normalizeGoalPlanSettings(value: unknown): GoalPlanSettings {
 	if (value === undefined || value === null) return defaultGoalPlanSettings();
-	if (typeof value !== "object" || Array.isArray(value)) {
+	if (!isPlainObject(value)) {
 		return {
 			newSessionMode: "preset",
-			warnings: [`${SETTINGS_FILE} must be a JSON object; ignoring it.`],
+			warnings: [`${SECTION_LABEL} must be a JSON object; ignoring it.`],
 		};
 	}
 
-	const root = value as Record<string, unknown>;
+	const root = value;
 	const warnings: string[] = [];
 
 	let section: Record<string, unknown> = root;
 	if (root.newSession !== undefined) {
-		if (root.newSession && typeof root.newSession === "object" && !Array.isArray(root.newSession)) {
-			section = root.newSession as Record<string, unknown>;
+		if (isPlainObject(root.newSession)) {
+			section = root.newSession;
 		} else if (root.newSession !== null) {
-			warnings.push(`${SETTINGS_FILE}: "newSession" must be an object; ignoring it.`);
+			warnings.push(`${SECTION_LABEL}: "newSession" must be an object; ignoring it.`);
 			return { newSessionMode: "preset", warnings };
 		}
 	}
@@ -81,14 +89,26 @@ export function normalizeGoalPlanSettings(value: unknown): GoalPlanSettings {
 		if (section.mode === "preset" || section.mode === "current") {
 			newSessionMode = section.mode;
 		} else {
-			warnings.push(`${SETTINGS_FILE}: invalid mode "${String(section.mode)}" (expected "preset" or "current").`);
+			warnings.push(`${SECTION_LABEL}: invalid mode "${String(section.mode)}" (expected "preset" or "current").`);
 		}
 	}
 
-	const rawProvider = section.provider;
-	const rawModel = section.model !== undefined ? section.model : section.id;
+	const nestedModel = isPlainObject(section.model) ? section.model : undefined;
+	const rawProvider = nestedModel ? nestedModel.provider : section.provider;
+	const rawModel = nestedModel
+		? (nestedModel.id !== undefined ? nestedModel.id : nestedModel.model)
+		: (section.model !== undefined ? section.model : section.id);
 	const provider = readString(rawProvider);
 	const model = readString(rawModel);
+
+	const nestedThinking = nestedModel
+		? (nestedModel.thinking !== undefined
+			? nestedModel.thinking
+			: nestedModel.thinkingLevel !== undefined
+				? nestedModel.thinkingLevel
+				: nestedModel.thinking_level)
+		: undefined;
+	const nestedThinkingProvided = nestedThinking !== undefined && nestedThinking !== null && nestedThinking !== "";
 
 	const preset: SessionModelOverride = {};
 	const providerProvided = rawProvider !== undefined && rawProvider !== null && rawProvider !== "";
@@ -96,12 +116,17 @@ export function normalizeGoalPlanSettings(value: unknown): GoalPlanSettings {
 	if (provider && model) {
 		preset.provider = provider;
 		preset.model = model;
-	} else if (providerProvided || modelProvided) {
-		warnings.push(`${SETTINGS_FILE}: both "provider" and "model" must be non-empty strings to override the model.`);
+	} else if (providerProvided || modelProvided || (nestedModel && !nestedThinkingProvided)) {
+		warnings.push(
+			nestedModel
+				? `${SECTION_LABEL}: both "model.provider" and "model.id" must be non-empty strings to override the model.`
+				: `${SECTION_LABEL}: both "provider" and "model" must be non-empty strings to override the model.`,
+		);
 	}
 
-	const rawThinking =
-		section.thinkingLevel !== undefined
+	const rawThinking = nestedThinking !== undefined
+		? nestedThinking
+		: section.thinkingLevel !== undefined
 			? section.thinkingLevel
 			: section.thinking_level !== undefined
 				? section.thinking_level
@@ -111,7 +136,7 @@ export function normalizeGoalPlanSettings(value: unknown): GoalPlanSettings {
 			preset.thinkingLevel = rawThinking;
 		} else {
 			warnings.push(
-				`${SETTINGS_FILE}: invalid thinkingLevel "${String(rawThinking)}" (allowed: ${THINKING_LEVELS.join(", ")}).`,
+				`${SECTION_LABEL}: invalid thinkingLevel "${String(rawThinking)}" (allowed: ${THINKING_LEVELS.join(", ")}).`,
 			);
 		}
 	}
@@ -125,15 +150,11 @@ export function normalizeGoalPlanSettings(value: unknown): GoalPlanSettings {
 }
 
 export function parseGoalPlanSettings(rawJson: string | undefined): GoalPlanSettings {
-	if (typeof rawJson !== "string" || rawJson.trim() === "") return defaultGoalPlanSettings();
-	try {
-		return normalizeGoalPlanSettings(JSON.parse(rawJson));
-	} catch {
-		return {
-			newSessionMode: "preset",
-			warnings: [`${SETTINGS_FILE} contains invalid JSON; using defaults.`],
-		};
-	}
+	const { section, warnings } = extractExtensionSection(rawJson, GOAL_PLAN_SETTINGS_KEY);
+	const normalized = normalizeGoalPlanSettings(section);
+	return warnings.length > 0
+		? { ...normalized, warnings: [...warnings, ...normalized.warnings] }
+		: normalized;
 }
 
 export function formatSessionOverride(override: SessionModelOverride): string {

@@ -1,6 +1,6 @@
 /**
  * Q&A 抽取器 — 从 AI 回复中提取问题，统一交给 question-taking 交互模块回答
- * 自动触发: AI 回复完成后自动检测问题并弹出选择（可用 settings.json 的 qna.autoExtract 关掉）
+ * 自动触发: AI 回复完成后自动检测问题并弹出选择（可用 extensions-settings.json 的 qna.autoExtract 关掉）
  * 手动触发: /qna（不受 qna.autoExtract 影响）
  *
  * 这一层是适配器：读盘、pi 运行时调用都在这里，判定逻辑在 extraction.ts / settings.ts。
@@ -8,8 +8,9 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Model, ThinkingLevel, UserMessage } from "@earendil-works/pi-ai";
-import { BorderedLoader } from "@earendil-works/pi-coding-agent";
+import { BorderedLoader, getAgentDir } from "@earendil-works/pi-coding-agent";
 
+import { type ExtensionSectionResult, loadExtensionSection } from "../extension-settings/settings.ts";
 import { askExtractedQuestions } from "../question-taking/interaction.ts";
 import { isGoalXLoaded } from "../goal-x-rpc/rpc.ts";
 import { isQnaSuppressedByActiveGoal, rejectManualQnaForActiveGoal } from "./goal-policy.ts";
@@ -24,26 +25,43 @@ import {
 	getLastAssistantText,
 	shouldAutoExtract,
 } from "./extraction.ts";
-import { authFallbackNotice, defaultQnaSettings, normalizeQnaSettings, resolveExtractionModel, type QnaSettings } from "./settings.ts";
+import {
+	authFallbackNotice,
+	defaultQnaSettings,
+	normalizeQnaSection,
+	QNA_SETTINGS_KEY,
+	resolveExtractionModel,
+	type QnaSettings,
+} from "./settings.ts";
 
 /** 已处理过的消息 ID，防止重复触发 */
 const processedMessageIds = new Set<string>();
 
+export interface QnaOptions {
+	/** Override the directory holding `extensions-settings.json` (defaults to Pi's agent dir). */
+	agentDir?: string;
+	/** Override section loader (used by tests to inspect disk read timing). */
+	readSection?: (agentDir: string, key: string) => ExtensionSectionResult;
+}
+
 /**
- * 每次调 pi.getSettings() 拿合并视图（global+project，自定义键原样保留），
- * 顺带获得项目级配置能力。配置在 Pi 启动/`/reload` 时读盘，会话内编辑
- * settings.json 需 `/reload` 后生效。
+ * 每次从 `~/.pi/agent/extensions-settings.json` 按需读取 `qna` 分节，
+ * 改完配置无需 `/reload` 即生效。
+ * 顶层 warnings（如 JSON 损坏、读取失败）按 qna 既有策略静默降级为默认值，
+ * 避免自动触发路径频繁弹窗干扰会话。
  */
-function loadSettings(pi: ExtensionAPI): QnaSettings {
+function loadSettings(options: QnaOptions): QnaSettings {
 	try {
-		return normalizeQnaSettings(pi.getSettings());
+		const read = options.readSection ?? loadExtensionSection;
+		const { section } = read(options.agentDir ?? getAgentDir(), QNA_SETTINGS_KEY);
+		return normalizeQnaSection(section);
 	} catch {
 		// 读取失败一律按"未配置"处理，配置问题不该让 /qna 不可用
 		return defaultQnaSettings();
 	}
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, options: QnaOptions = {}) {
 	// Ask pi-goal-x only when it is loaded (its /goal-settings command always is), so
 	// sessions without it do not wait for an RPC timeout before every Q&A.
 	const goalHost = (ctx: ExtensionContext) => ({
@@ -53,10 +71,10 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_settled", async (_event, ctx) => {
 		if (ctx.mode !== "tui" || !ctx.model) return;
-		// 纯内存的判定放最前面：绝大多数回复根本不带尾部问号，不该为它们读两次盘。
+		// 纯内存的判定放最前面：绝大多数回复根本不带尾部问号，不该为它们读盘。
 		const lastText = lastAssistantText(ctx);
 		if (!lastText || !shouldAutoExtract(lastText, processedMessageIds)) return;
-		const settings = loadSettings(pi);
+		const settings = loadSettings(options);
 		if (!settings.autoExtract) return;
 		if (await isQnaSuppressedByActiveGoal(goalHost(ctx))) return;
 
@@ -82,7 +100,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			// 手动入口刻意不看 autoExtract：那个开关只管自动触发。
-			await runQna(ctx, lastText, loadSettings(pi));
+			await runQna(ctx, lastText, loadSettings(options));
 		},
 	});
 }

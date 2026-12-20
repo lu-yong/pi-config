@@ -1,7 +1,7 @@
 /**
  * qna 扩展的配置解析 — 纯逻辑，零 import（连 node 内置模块都不引），读盘留给 index.ts 这层适配器。
  *
- * 配置位置: ~/.pi/agent/settings.json 顶层的 "qna" 键。
+ * 配置位置: ~/.pi/agent/extensions-settings.json 顶层的 "qna" 键。
  * 抽取模型通过 { provider, id, thinking } 指定。
  *
  * 全部字段都是可选的：文件缺失、JSON 损坏、类型不对，一律降级到默认值，绝不抛异常 ——
@@ -17,7 +17,7 @@ export const DEFAULT_AUTO_EXTRACT = true;
 export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type QnaThinkingLevel = (typeof THINKING_LEVELS)[number];
 
-/** settings.json 里 qna.model 的形状 */
+/** extensions-settings.json 里 qna.model 的形状 */
 export interface QnaModelRef {
 	provider: string;
 	id: string;
@@ -63,10 +63,8 @@ export function normalizeQnaModelRef(value: unknown): QnaModelRef | null {
 	return { provider, id, thinking, invalidThinking: invalid };
 }
 
-/** 从已解析的 settings.json 值里取 qna 块；任何形状异常都降级到默认值 */
-export function normalizeQnaSettings(value: unknown): QnaSettings {
-	if (!value || typeof value !== "object") return defaultQnaSettings();
-	const section = (value as Record<string, unknown>)[QNA_SETTINGS_KEY];
+/** 规范化 qna 配置分节本身；任何形状异常都降级到默认值 */
+export function normalizeQnaSection(section: unknown): QnaSettings {
 	if (!section || typeof section !== "object" || Array.isArray(section)) return defaultQnaSettings();
 	const raw = section as Record<string, unknown>;
 	const rawModel = raw.model;
@@ -77,8 +75,14 @@ export function normalizeQnaSettings(value: unknown): QnaSettings {
 	};
 }
 
+/** 从已解析的 extensions-settings.json 对象里取 qna 块；任何形状异常都降级到默认值 */
+export function normalizeQnaSettings(value: unknown): QnaSettings {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return defaultQnaSettings();
+	return normalizeQnaSection((value as Record<string, unknown>)[QNA_SETTINGS_KEY]);
+}
+
 /**
- * settings.json 文本 -> qna 配置。传 undefined 表示文件读不到。
+ * extensions-settings.json 文本 -> qna 配置。传 undefined 表示文件读不到。
  * JSON 损坏在这里被吞掉，调用方永远拿到一份可用的配置。
  */
 export function parseQnaSettings(rawJson: string | undefined): QnaSettings {

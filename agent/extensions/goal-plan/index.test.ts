@@ -791,12 +791,17 @@ test("new-session preset offers preset and current choices and applies model + t
 		availableModels,
 	});
 	fs.writeFileSync(
-		path.join(h.cwd, "goal-plan-settings.json"),
+		path.join(h.cwd, "extensions-settings.json"),
 		JSON.stringify({
-			newSession: {
-				provider: "magpie",
-				model: "desktop/group/glm-flash",
-				thinkingLevel: "high",
+			"goal-plan": {
+				newSession: {
+					mode: "preset",
+					model: {
+						provider: "magpie",
+						id: "desktop/group/glm-flash",
+						thinking: "high",
+					},
+				},
 			},
 		}),
 	);
@@ -827,13 +832,15 @@ test("choosing follow-current-session carries the drafting session model and thi
 		availableModels,
 	});
 	fs.writeFileSync(
-		path.join(h.cwd, "goal-plan-settings.json"),
+		path.join(h.cwd, "extensions-settings.json"),
 		JSON.stringify({
-			newSession: {
-				mode: "current",
-				provider: "magpie",
-				model: "desktop/group/glm-flash",
-				thinkingLevel: "high",
+			"goal-plan": {
+				newSession: {
+					mode: "current",
+					provider: "magpie",
+					model: "desktop/group/glm-flash",
+					thinkingLevel: "high",
+				},
 			},
 		}),
 	);
@@ -858,11 +865,13 @@ test("unavailable preset model warns without blocking goal creation", async () =
 		availableModels: [],
 	});
 	fs.writeFileSync(
-		path.join(h.cwd, "goal-plan-settings.json"),
+		path.join(h.cwd, "extensions-settings.json"),
 		JSON.stringify({
-			provider: "magpie",
-			model: "missing-model",
-			thinking_level: "xhigh",
+			"goal-plan": {
+				provider: "magpie",
+				model: "missing-model",
+				thinking_level: "xhigh",
+			},
 		}),
 	);
 	await readyToPropose(h);
@@ -880,9 +889,11 @@ test("setModel auth failure or throw warns without aborting thinkingLevel or goa
 		availableModels: [{ provider: "magpie", id: "broken-oauth", throwError: "OAuth refresh failed" }],
 	});
 	fs.writeFileSync(
-		path.join(h.cwd, "goal-plan-settings.json"),
+		path.join(h.cwd, "extensions-settings.json"),
 		JSON.stringify({
-			newSession: { provider: "magpie", model: "broken-oauth", thinkingLevel: "high" },
+			"goal-plan": {
+				newSession: { provider: "magpie", model: "broken-oauth", thinkingLevel: "high" },
+			},
 		}),
 	);
 	await readyToPropose(h);
@@ -901,8 +912,8 @@ test("choosing implement-in-this-session ignores new-session preset and skips mo
 		availableModels: [{ provider: "magpie", id: "glm-flash" }],
 	});
 	fs.writeFileSync(
-		path.join(h.cwd, "goal-plan-settings.json"),
-		JSON.stringify({ newSession: { provider: "magpie", model: "glm-flash", thinkingLevel: "high" } }),
+		path.join(h.cwd, "extensions-settings.json"),
+		JSON.stringify({ "goal-plan": { newSession: { provider: "magpie", model: "glm-flash", thinkingLevel: "high" } } }),
 	);
 	await readyToPropose(h);
 	await h.propose(contract);

@@ -1,0 +1,9 @@
+{
+  "qna": {
+    "model": {
+      "provider": "magpie",
+      "id": "group/glm-flash",
+      "thinking": "low"
+    }
+  }
+}

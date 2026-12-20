@@ -209,10 +209,19 @@ test("virtual extraction models route through the current runtime and preserve r
 	assert.deepEqual(f.notices, [{ message: "未在 AI 回复中发现问题", level: "info" }]);
 });
 
-// 扩展入口的配置适配：loadSettings 必须把 getSettings() 的完整对象交给
-// normalizeQnaSettings（曾经错传 .qna 子对象给 JSON 解析器，导致全部配置静默失效）。
+// 扩展入口的配置适配：通过 agentDir 真实读盘 extensions-settings.json 中的 qna 分节。
 test("extension entry honors autoExtract=false and the configured extraction model", async (t) => {
 	const f = await fixture(t);
+	const agentDir = makeCwd();
+	fs.writeFileSync(
+		path.join(agentDir, "extensions-settings.json"),
+		JSON.stringify({
+			qna: {
+				autoExtract: false,
+				model: { provider: "qna-cheap", id: "cheap", thinking: "high" },
+			},
+		}),
+	);
 	const registered: {
 		settled?: (event: unknown, ctx: ExtensionContext) => Promise<void>;
 		qna?: (args: string, ctx: ExtensionContext) => Promise<void>;
@@ -224,10 +233,9 @@ test("extension entry honors autoExtract=false and the configured extraction mod
 		registerCommand: (name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
 			if (name === "qna") registered.qna = def.handler;
 		},
-		getSettings: () => ({ qna: { autoExtract: false, model: { provider: "qna-cheap", id: "cheap", thinking: "high" } } }),
 		getCommands: () => [],
 	};
-	qnaExtension(pi as never);
+	qnaExtension(pi as never, { agentDir });
 
 	// lastAssistantText 走 ctx.sessionManager.getBranch()；给一条带问号的回复。
 	const branch = [
@@ -369,27 +377,32 @@ function settledCtx(
 	} as unknown as ExtensionContext;
 }
 
-/** 注册扩展并捕获处理器；getSettings 的调用次数用来验证判定链里的读盘时机。 */
-function registerQna(getSettings: () => unknown, events?: unknown, goalXLoaded = events !== undefined) {
+/** 注册扩展并捕获处理器；readSection 的调用次数用来验证判定链里的读盘时机。 */
+function registerQna(readSettings: () => unknown, events?: unknown, goalXLoaded = events !== undefined) {
 	const registered: {
 		settled?: (event: unknown, ctx: ExtensionContext) => Promise<void>;
 		qna?: (args: string, ctx: ExtensionContext) => Promise<void>;
 	} = {};
-	qnaExtension({
-		on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) => {
-			if (name === "agent_settled") registered.settled = handler;
+	qnaExtension(
+		{
+			on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) => {
+				if (name === "agent_settled") registered.settled = handler;
+			},
+			registerCommand: (name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
+				if (name === "qna") registered.qna = def.handler;
+			},
+			events,
+			getCommands: () => (goalXLoaded ? [{ name: "goal-settings" }] : []),
+		} as never,
+		{
+			agentDir: "/unused-test-agent-dir",
+			readSection: () => ({ section: readSettings(), warnings: [] }),
 		},
-		registerCommand: (name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
-			if (name === "qna") registered.qna = def.handler;
-		},
-		getSettings,
-		events,
-		getCommands: () => (goalXLoaded ? [{ name: "goal-settings" }] : []),
-	} as never);
+	);
 	return registered;
 }
 
-const autoExtractSettings = { read: () => ({ qna: { autoExtract: true } }) };
+const autoExtractSettings = { read: () => ({ autoExtract: true }) };
 
 test("问答成功路径：两题逐题作答后汇总写入编辑器，格式与通知与实现一致", async (t) => {
 	const f = await fixture(t);
@@ -439,7 +452,7 @@ test("问答被跳过：Esc 取消后仅提示已跳过，不写编辑器", asyn
 test("agent_settled 正路径：尾部问号 → 读盘 → 配置的抽取模型 → 问答 → 汇总", async (t) => {
 	const f = await fixture(t);
 	const settings = {
-		read: () => ({ qna: { autoExtract: true, model: { provider: "qna-cheap", id: "cheap", thinking: "high" } } }),
+		read: () => ({ autoExtract: true, model: { provider: "qna-cheap", id: "cheap", thinking: "high" } }),
 	};
 	const readMock = t.mock.method(settings, "read");
 	const registered = registerQna(settings.read);
@@ -465,7 +478,7 @@ test("agent_settled 正路径：尾部问号 → 读盘 → 配置的抽取模�
 	assert.deepEqual(f.notices, [{ message: "已汇总 1 个问题，编辑后提交即可", level: "info" }]);
 });
 
-test("settled 的纯内存判定先于读盘：mode/model/文本判定未过时不触发 getSettings", async (t) => {
+test("settled 的纯内存判定先于读盘：mode/model/文本判定未过时不触发读盘", async (t) => {
 	const f = await fixture(t);
 	const settings = { ...autoExtractSettings };
 	const readMock = t.mock.method(settings, "read");
@@ -683,7 +696,7 @@ test("toolCall 返回空 questions 数组时提示未发现问题", async (t) =>
 
 test("不可解析的自由文本或坏工具参数应给 warning 提示，且不计入已处理指纹", async (t) => {
 	const f = await fixture(t);
-	const registered = registerQna(() => ({ qna: { autoExtract: true, model: { provider: "qna-cheap", id: "cheap", thinking: "low" } } }));
+	const registered = registerQna(() => ({ autoExtract: true, model: { provider: "qna-cheap", id: "cheap", thinking: "low" } }));
 	const components: any[] = [];
 	const editor: string[] = [];
 	const ctx = interactiveCtx(f, editor, components, {
