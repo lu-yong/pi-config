@@ -228,18 +228,17 @@ export function renderFooterLines(
 		),
 	];
 
-	const subagentCost = formatSubagentCost(
-		snapshot.extensionStatuses.get(SUBAGENT_COST_STATUS_KEY),
-	);
-	if (subagentCost) {
-		line1Right.push(fg("green", `${ICONS.subagentCost} ${subagentCost}`));
-	}
-
 	const line2Left: string[] = [
 		fg("cyan", `${ICONS.model} ${snapshot.modelId ?? "no-model"}`),
 	];
 	if (snapshot.thinkingLevel) {
 		line2Left.push(fg("magenta", `${ICONS.thinking} ${snapshot.thinkingLevel}`));
+	}
+	const subagentCost = formatSubagentCost(
+		snapshot.extensionStatuses.get(SUBAGENT_COST_STATUS_KEY),
+	);
+	if (subagentCost) {
+		line2Left.push(fg("green", `${ICONS.subagentCost} ${subagentCost}`));
 	}
 
 	const context = formatContextBar(snapshot.contextTokens, snapshot.contextMaxTokens);

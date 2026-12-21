@@ -96,7 +96,7 @@ test("renderFooterLines formats token counts and elapsed durations through the s
 	}
 });
 
-test("renderFooterLines compacts subagent_cost into line 1 right and keeps other statuses on line 3", () => {
+test("renderFooterLines compacts subagent_cost into line 2 left and keeps other statuses on line 3", () => {
 	for (const [raw, expected] of [
 		["   ", undefined],
 		["\x1b[32m   \x1b[39m", undefined],
@@ -118,13 +118,33 @@ test("renderFooterLines compacts subagent_cost into line 1 right and keeps other
 		);
 		assert.equal(lines.length, 2, `raw=${JSON.stringify(raw)}`);
 		const plain1 = stripAnsi(lines[0]!);
+		assert.match(plain1, /12m$/, `raw=${JSON.stringify(raw)}`);
+		assert.ok(!plain1.includes("\uf0d6"), `raw=${JSON.stringify(raw)} -> ${plain1}`);
+
+		const plain2 = stripAnsi(lines[1]!);
 		if (expected === undefined) {
-			assert.match(plain1, /12m$/, `raw=${JSON.stringify(raw)}`);
+			assert.ok(!plain2.includes("\uf0d6"), `raw=${JSON.stringify(raw)} -> ${plain2}`);
+			assert.match(plain2, /medium\s+\u{f035b}/u, `raw=${JSON.stringify(raw)} -> ${plain2}`);
 		} else {
-			assert.ok(plain1.endsWith(`12m • \uf0d6 ${expected}`), `raw=${JSON.stringify(raw)} -> ${plain1}`);
-			assert.ok(lines[0]!.includes(`\x1b[32m\uf0d6 ${expected}\x1b[39m`));
+			assert.ok(
+				plain2.startsWith(`\u{f06a9} desktop/group/glm • \u{f0208} medium • \uf0d6 ${expected} `),
+				`raw=${JSON.stringify(raw)} -> ${plain2}`,
+			);
+			assert.ok(lines[1]!.includes(`\x1b[32m\uf0d6 ${expected}\x1b[39m`));
 		}
 	}
+
+	const withoutThinking = renderFooterLines(
+		snapshot({
+			thinkingLevel: undefined,
+			extensionStatuses: new Map([["subagent_cost", "Subagents: \uf0d6 $0.0234"]]),
+		}),
+		160,
+		mockTheme as never,
+	);
+	assert.equal(withoutThinking.length, 2);
+	assert.match(stripAnsi(withoutThinking[0]!), /12m$/);
+	assert.ok(stripAnsi(withoutThinking[1]!).startsWith("\u{f06a9} desktop/group/glm • \uf0d6 $0.02 "));
 
 	const withOther = renderFooterLines(
 		snapshot({
@@ -137,7 +157,8 @@ test("renderFooterLines compacts subagent_cost into line 1 right and keeps other
 		mockTheme as never,
 	);
 	assert.equal(withOther.length, 3);
-	assert.match(stripAnsi(withOther[0]!), /12m • \uf0d6 \$0$/);
+	assert.match(stripAnsi(withOther[0]!), /12m$/);
+	assert.ok(stripAnsi(withOther[1]!).includes("medium • \uf0d6 $0 "));
 	assert.equal(withOther[2], "<dim>readonly</dim>");
 
 	const narrowWithSubagent = renderFooterLines(
