@@ -10,7 +10,7 @@
 | `agent/extensions-settings.json` | 本仓库维护扩展的统一配置文件（按扩展名分节） |
 | `agent/skills/` | 本仓库维护的 `impl-with-spawn` 和 `wayfinder` 技能 |
 | `agent/prompts/` | `/wayfinder`、`/audit-context` 命令模板 |
-| `agent/subagent-manager/agents/` | 自定义 `code-reviewer` 子 agent 定义 |
+| `agent/subagent-manager/settings.json` | 子 agent 管理器设置 |
 | `agent/keybindings.json` | 键位覆盖 |
 | `agent/pi-goal-x-settings.json` | pi-goal-x 全局设置（完成审计模型） |
 | `web-search.json` | 网络搜索配置 |
@@ -55,7 +55,7 @@
 
 - [Wayfinder 使用指南](agent/skills/wayfinder/README.md)介绍如何使用 `/wayfinder` 规划多会话工作。它依赖外部命令 [taskmd](https://github.com/driangle/taskmd)，需自行安装。
 - `impl-with-spawn` 提供任务拆分和子 agent 协作流程，可通过 `/skill:impl-with-spawn` 使用。
-- `/goal-review` 使用 `code-reviewer` 子 agent 评审代码，依赖 `pi-subagent-manager` 和可用的 `code-review` 技能。可通过 `/agents` 管理子 agent，通过 `/agents tree` 查看线程。
+- 日常代码评审使用 `pi-subagent-manager` 内置的 `reviewer`。安装外部 `code-review` 技能后，可用 `/skill:code-review` 手动发起深度评审。通过 `/agents` 管理子 agent，通过 `/agents tree` 查看线程。
 
 除上述仓库维护的技能外，本机还可能安装其他技能和插件；具体可用内容以本机 Pi 配置为准。
 

@@ -42,9 +42,6 @@ agent/crashes.json
 agent/pi-goal-x-trusted-verify.json
 agent/subagent-manager/*
 !agent/subagent-manager/settings.json
-!agent/subagent-manager/agents/
-agent/subagent-manager/agents/*
-!agent/subagent-manager/agents/code-reviewer.md
 web-search-cache/
 
 .pi/skills/openspec-apply-change/
